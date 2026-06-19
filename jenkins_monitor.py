@@ -14,7 +14,6 @@ import jenkins
 import json
 import os
 import urllib3
-import requests
 import re
 import time
 import sys
