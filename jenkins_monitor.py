@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "python-jenkins>=1.8",
+#   "click>=8.1",
+# ]
+# ///
 """
 Jenkins Build Monitor - Unified script with one-time and watch modes
-Install: pip install python-jenkins click
 """
 
 import jenkins
@@ -324,7 +330,7 @@ def show_refresh_status(refresh_status):
 def display_filtered_builds(builds, last_builds=None, watch_mode=False):
     """Display the filtered builds in a readable format"""
     if not builds:
-        print("\nNo builds found with MY_JOB_PARAMETER=true")
+        print("\nNo builds found matching the specified filters.")
         return
 
     # Detect new builds in watch mode

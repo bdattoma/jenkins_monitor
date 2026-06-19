@@ -42,12 +42,30 @@ A unified CLI tool to monitor Jenkins job builds. Supports both one-time reports
 
 ## Installation
 
+### With uv
+
+Requires [uv](https://docs.astral.sh/uv/) – the fast Python package installer and virtual environment manager.
+
+```bash
+# Install uv (if you haven't already)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# That's it – all dependencies are declared inline in jenkins_monitor.py
+```
+
+```bash
+# Run with uv (auto-installs dependencies)
+uv run jenkins_monitor.py
+```
+
+### With pip
+
 ```bash
 # Install dependencies
-pip install -r requirements.txt
-
-# Or install directly
 pip install python-jenkins click
+
+# Or install from requirements.txt
+pip install -r requirements.txt
 ```
 
 ## Quick Start
