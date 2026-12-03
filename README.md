@@ -17,6 +17,12 @@ A unified CLI tool to monitor Jenkins job builds. Supports both one-time reports
 - `--include-children` also fetches builds triggered by each watched job's builds (e.g. deploy jobs triggered by a parent pipeline)
 - Child builds are first-class rows: filters, failed-stage detection and watch-mode NEW markers apply to them
 - Shown grouped under their parent build with a `Parent` column
+- Human-retriggered child builds (rebuilds / replays) are found via their build causes even though no parent console ever logged them
+
+🌍 **Server-Wide Running View**:
+- `--all-running` reports every build currently running on the server, one row per build
+- Each build's parent is taken from its own upstream cause when present (`Parent` column), no watched jobs needed
+- Only parameter filters (`-f`) apply; incompatible options (`--job`, `-c`, `-s`, `--status`, `-l`) are rejected with an error
 
 🔍 **Flexible Filtering**:
 - Show all builds (default)
@@ -199,6 +205,12 @@ triggered builds (`Starting building: ...` / `Triggering a new build of ...` lin
 child builds are fetched too — **one level deep**. This works for pipeline `build` steps and
 parameterized triggers, on any Jenkins without extra plugins.
 
+Human-retriggered child builds (Rebuild plugin or replayed pipelines) never log such a line in
+any parent's console — the parent already finished. Those are found by sweeping each child
+job's recent build **causes** instead: a build is linked to the watched parent when its
+`BuildUpstreamCause` points at a fetched parent build, or when its `RebuildCause` chains back
+(via rebuild-of-rebuild) to an already-known child build.
+
 Child builds are regular rows in the table:
 - They carry a `Parent` column (e.g. `parent-pipeline #527`) and are grouped directly below
   their parent build
@@ -211,14 +223,39 @@ Child builds are regular rows in the table:
 > call per job, so refreshes stay fast. Children of children are not followed (one
 > level only).
 
+## All Running Builds (`--all-running`)
+
+```bash
+# Everything currently running on the server
+python jenkins_monitor.py --all-running
+
+# Limited to your world, refreshed every 30 seconds
+python jenkins_monitor.py --all-running -f CLUSTER_TYPE=selfmanaged --watch
+```
+
+`--all-running` is a standalone mode that answers "what is running on this Jenkins
+server right now?":
+
+- Running builds come from a single Jenkins `/computer` API call, and their details
+  (parameters, causes) from one batched call per distinct running job — fast even on
+  busy servers
+- Each row's `Parent` column is taken from the build's own upstream cause when
+  present (a rebuilt/replayed run keeps the original upstream cause, so rebuilds
+  report the true originating parent); builds started by hand show `Parent: -`
+- Only `-f` parameter filters apply (e.g. `-f CLUSTER_TYPE=selfmanaged` to cut the
+  server-wide noise down to your jobs); every row is `RUNNING` by construction
+- `--job`, `-c`, `-s`, `--status` and `-l` cannot be combined with it — the command
+  exits with an error explaining why
+
 ## Command-Line Options
 
 ```
 Options:
   --url TEXT           Jenkins server URL [env: JENKINS_URL]
-  --job TEXT           Jenkins job path to monitor (required) [env: JENKINS_JOB]
+  --job TEXT           Jenkins job path to monitor [env: JENKINS_JOB]
                        Can be used multiple times to watch several jobs at once
                        JENKINS_JOB also supports comma-separated job paths
+                       Not needed with --all-running
   --user TEXT          Jenkins username (required) [env: JENKINS_USER]
   --token TEXT         Jenkins API token (required) [env: JENKINS_TOKEN]
   -l, --limit INTEGER  Number of builds to check (0 = all) [default: 10]
@@ -236,6 +273,11 @@ Options:
                        Also fetch builds triggered by each build of the watched
                        jobs (child jobs, one level deep). Filters apply to child
                        builds too
+  --all-running         Report every build currently running on the server, one
+                       row per build, with its parent taken from the build's
+                       upstream cause when present. Standalone mode: cannot be
+                       combined with --job, -c, -s, --status or -l; only -f
+                       parameter filters apply
   -p, --parallel INTEGER
                        Number of concurrent Jenkins API requests (1 = sequential)
                        [default: 4]. Lower this if the server throttles or errors
@@ -591,6 +633,8 @@ Includes columns: job, parent_job, parent_number, number, status, building, time
 
 ### Child Jobs Not Detected
 - Child discovery parses the parent build's console for `Starting building: ...` / `Triggering a new build of ...` lines — check the parent build's console in Jenkins to confirm those lines exist
+- Human-retriggered builds (rebuilds / replays) don't appear in any parent console; they are found via their build causes (upstream cause / rebuild chain) instead, by sweeping the last 50 builds of each discovered child job
+- A completely fresh manual run ("Build with Parameters", no rebuild) has **no causal link** to any parent — it is genuinely nobody's child. Watch that job directly (e.g. `--job rhoai/autotrigger-smoke`) to capture it
 - Jobs started in ways that don't log these lines (e.g. external schedulers, webhooks) are not discovered
 - Children of children are not followed (one level only)
 - Run with `--debug` to see which child builds were found
