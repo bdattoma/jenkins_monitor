@@ -392,13 +392,31 @@ def matches_failed_stage_filter(failed_stages, stage_filters):
     return False
 
 
-def format_filter_summary(filters, stage_filters):
-    """Build a human-readable summary of active parameter and stage filters"""
+def matches_status_filter(status, status_filters):
+    """Check if a build's status matches the status filter criteria
+
+    Args:
+        status: Build status string (e.g. RUNNING, FAILURE)
+        status_filters: List of status names (OR logic, case-insensitive)
+
+    Returns:
+        True if no filters are given, or if the status matches any filter value
+    """
+    if not status_filters:
+        return True  # No status filters means match everything
+
+    return str(status).upper() in (f.upper() for f in status_filters)
+
+
+def format_filter_summary(filters, stage_filters, status_filters=None):
+    """Build a human-readable summary of active parameter, stage and status filters"""
     parts = []
     if filters:
         parts.append(', '.join(f"{k}={v}" for k, v in filters.items()))
     if stage_filters:
         parts.append(" | ".join(f"Failed Stage: {s}" for s in stage_filters))
+    if status_filters:
+        parts.append(" | ".join(f"Status: {s}" for s in status_filters))
     return ' | '.join(parts) if parts else None
 
 
@@ -464,8 +482,8 @@ def fetch_job_builds(server, job_name, limit, fetcher, debug=False):
 
 
 def get_builds(server, job_name, limit=None, filter_params=None, failed_stages_filter=None,
-               include_children=False, fetcher=None, debug=False, quiet_mode=False):
-    """Get builds for a single job, optionally filtered by parameters and/or failed stages
+               status_filter=None, include_children=False, fetcher=None, debug=False, quiet_mode=False):
+    """Get builds for a single job, optionally filtered by parameters, failed stages and/or status
 
     Fetches build details in a single batched API call and runs the remaining
     HTTP requests (failed stages, child discovery, child details) in parallel
@@ -475,6 +493,8 @@ def get_builds(server, job_name, limit=None, filter_params=None, failed_stages_f
         failed_stages_filter: List of failed stage names to filter by (case-insensitive
                               substring match, OR logic). Builds that did not fail at any
                               matching stage are excluded.
+        status_filter: List of statuses to show (OR logic, case-insensitive, e.g.
+                       ['RUNNING']). Builds with any other status are excluded.
         include_children: If True, also fetch builds triggered by each build of this job
                           (child jobs, one level deep). Filters apply to child builds too.
         fetcher: ParallelFetcher used to run HTTP requests concurrently
@@ -488,7 +508,7 @@ def get_builds(server, job_name, limit=None, filter_params=None, failed_stages_f
         fetcher = ParallelFetcher(parallel=1)
 
     filters = parse_filter_params(filter_params)
-    filter_summary = format_filter_summary(filters, failed_stages_filter)
+    filter_summary = format_filter_summary(filters, failed_stages_filter, status_filter)
 
     # --- Phase 1: batch-fetch details for the builds to check (one API call)
     build_infos = fetch_job_builds(server, job_name, limit, fetcher, debug=debug)
@@ -511,9 +531,14 @@ def get_builds(server, job_name, limit=None, filter_params=None, failed_stages_f
     # --- Phase 2: failed stages for FAILURE builds that pass the parameter filters.
     # Running builds are skipped: wfapi would only return partial stage info,
     # and a preliminary result set mid-run must not count as final FAILURE.
-    stage_nums = [bi['number'] for bi, params in entries
-                  if bi['result'] == 'FAILURE' and not bi.get('building')
-                  and matches_filter(params, filters)]
+    # Skipped entirely when the status filter excludes FAILURE (no stage data
+    # could ever be shown).
+    if status_filter and 'FAILURE' not in (s.upper() for s in status_filter):
+        stage_nums = []
+    else:
+        stage_nums = [bi['number'] for bi, params in entries
+                      if bi['result'] == 'FAILURE' and not bi.get('building')
+                      and matches_filter(params, filters)]
     if stage_nums:
         tasks = [lambda n=n: get_failed_stages(server, job_name, n, debug=debug)
                  for n in stage_nums]
@@ -535,6 +560,9 @@ def get_builds(server, job_name, limit=None, filter_params=None, failed_stages_f
             continue
 
         status = build_status(build_info)
+        if not matches_status_filter(status, status_filter):
+            continue
+
         failed_stages = parent_stages.get(build_info['number'], []) if status == 'FAILURE' else []
 
         if not matches_failed_stage_filter(failed_stages, failed_stages_filter):
@@ -589,9 +617,13 @@ def get_builds(server, job_name, limit=None, filter_params=None, failed_stages_f
 
             # 4c: failed stages for FAILURE children passing the parameter filters.
             # Running children are skipped (partial stage info, preliminary result).
-            stage_keys = [key for key, info in child_infos.items()
-                          if info['result'] == 'FAILURE' and not info.get('building')
-                          and matches_filter(get_build_parameters(info), filters)]
+            # Skipped entirely when the status filter excludes FAILURE.
+            if status_filter and 'FAILURE' not in (s.upper() for s in status_filter):
+                stage_keys = []
+            else:
+                stage_keys = [key for key, info in child_infos.items()
+                              if info['result'] == 'FAILURE' and not info.get('building')
+                              and matches_filter(get_build_parameters(info), filters)]
             if stage_keys:
                 tasks = [lambda k=k: get_failed_stages(server, k[0], k[1], debug=debug)
                          for k in stage_keys]
@@ -612,6 +644,9 @@ def get_builds(server, job_name, limit=None, filter_params=None, failed_stages_f
                     continue
 
                 child_status = build_status(child_info)
+                if not matches_status_filter(child_status, status_filter):
+                    continue
+
                 child_failed = child_stages.get((child_job, child_num), []) \
                     if child_status == 'FAILURE' else []
 
@@ -645,8 +680,8 @@ def get_builds(server, job_name, limit=None, filter_params=None, failed_stages_f
 
 
 def get_all_builds(server, jobs, limit=None, filter_params=None, failed_stages_filter=None,
-                   include_children=False, fetcher=None, job_fetcher=None, debug=False,
-                   quiet_mode=False):
+                   status_filter=None, include_children=False, fetcher=None, job_fetcher=None,
+                   debug=False, quiet_mode=False):
     """Fetch builds for multiple jobs and merge them into a single list
 
     Per-job failures (bad path, no permission, ...) are collected instead of
@@ -677,6 +712,7 @@ def get_all_builds(server, jobs, limit=None, filter_params=None, failed_stages_f
 
     tasks = [lambda j=j: get_builds(server, j, limit=limit, filter_params=filter_params,
                                     failed_stages_filter=failed_stages_filter,
+                                    status_filter=status_filter,
                                     include_children=include_children, fetcher=fetcher,
                                     debug=debug, quiet_mode=True)
              for j in jobs]
@@ -947,7 +983,7 @@ def save_to_csv(builds, filename="jenkins_builds_status.csv", debug=False):
             traceback.print_exc()
 
 def show_intro(user_info, version, jobs, limit=None, filter_params=None, failed_stages_filter=None,
-               include_children=False, parallel=None):
+               status_filter=None, include_children=False, parallel=None):
     """Show the watch mode introduction header"""
     print(f"{Colors.BOLD}JENKINS BUILD MONITOR - WATCH MODE{Colors.RESET}")
     print(f"Jenkins: {version}")
@@ -974,7 +1010,7 @@ def show_intro(user_info, version, jobs, limit=None, filter_params=None, failed_
 
     # Filter info
     filters = parse_filter_params(filter_params)
-    filter_summary = format_filter_summary(filters, failed_stages_filter)
+    filter_summary = format_filter_summary(filters, failed_stages_filter, status_filter)
     if filter_summary:
         print(f"Filters: {filter_summary}")
     else:
@@ -1005,6 +1041,10 @@ def show_iteration_header(iteration, refresh_status):
               help='Filter builds by parameter (e.g., -f MY_JOB_PARAMETER=true -f ENV=prod). Can be used multiple times. If not specified, shows all builds.')
 @click.option('--failed-stage', '-s', 'failed_stage_filter', multiple=True,
               help='Show only builds that failed at this stage (case-insensitive substring match, e.g. -s "Install Cluster"). Can be used multiple times (OR logic). Non-failed builds are excluded.')
+@click.option('--status', 'status_filter', multiple=True,
+              help='Show only builds with this status (e.g. --status RUNNING). One of: SUCCESS, '
+                   'FAILURE, UNSTABLE, ABORTED, RUNNING, UNKNOWN. Can be used multiple times or '
+                   'comma-separated (OR logic).')
 @click.option('--include-children', '-c', is_flag=True,
               help='Also fetch builds triggered by each build of the watched jobs (child jobs, one '
                    'level deep), e.g. install-cluster jobs triggered by a matrix run. Child builds '
@@ -1026,7 +1066,7 @@ def show_iteration_header(iteration, refresh_status):
               help='CSV output filename')
 @click.option('--debug', '-d', is_flag=True,
               help='Enable debug mode with verbose output (one-time mode only)')
-def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, include_children, parallel, watch, interval, no_verify_ssl, save, json_file, csv_file, debug):
+def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, status_filter, include_children, parallel, watch, interval, no_verify_ssl, save, json_file, csv_file, debug):
     """
     Jenkins Build Monitor - Monitor one or more Jenkins jobs, optionally filtered by parameters
 
@@ -1051,6 +1091,9 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, incl
 
     #### Only builds failing at a specific stage ####
       python jenkins_monitor.py --job team/pipelineA -s "Install Cluster"
+
+    #### Only builds with a specific status ####
+      python jenkins_monitor.py --job team/pipelineA --status RUNNING --watch
     """
     try:
         # Convert limit
@@ -1063,6 +1106,21 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, incl
             job_list.extend(part.strip() for part in j.split(',') if part.strip())
         if not job_list:
             click.echo(f"{Colors.RED}Error: at least one --job is required{Colors.RESET}", err=True)
+            sys.exit(1)
+
+        # Normalize the status filter: split comma-separated entries,
+        # uppercase, and validate against the known status names
+        valid_statuses = {'SUCCESS', 'FAILURE', 'UNSTABLE', 'ABORTED', 'RUNNING', 'UNKNOWN'}
+        status_list = []
+        for entry in status_filter:
+            for part in entry.split(','):
+                part = part.strip().upper()
+                if part:
+                    status_list.append(part)
+        invalid = sorted(set(status_list) - valid_statuses)
+        if invalid:
+            click.echo(f"{Colors.RED}Error: invalid --status value(s): {', '.join(invalid)}. "
+                       f"Valid values: {', '.join(sorted(valid_statuses))}{Colors.RESET}", err=True)
             sys.exit(1)
 
         # Connect to Jenkins (thread-safe proxy: each worker thread gets its
@@ -1084,7 +1142,7 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, incl
         if watch:
             # Watch mode
             show_intro(jenkins_user, version, job_list, build_limit, filter_params, failed_stage_filter,
-                       include_children, parallel=parallel)
+                       status_list, include_children, parallel=parallel)
 
             print(f"Refresh interval: {interval} seconds")
             if no_verify_ssl:
@@ -1105,6 +1163,7 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, incl
                         builds, job_errors = get_all_builds(server, job_list, limit=build_limit,
                                                             filter_params=filter_params,
                                                             failed_stages_filter=failed_stage_filter,
+                                                            status_filter=status_list,
                                                             include_children=include_children,
                                                             fetcher=fetcher, job_fetcher=job_fetcher,
                                                             debug=False, quiet_mode=True)
@@ -1125,7 +1184,7 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, incl
                     if iteration > 1:
                         clear_screen()
                         show_intro(jenkins_user, version, job_list, build_limit, filter_params,
-                                   failed_stage_filter, include_children, parallel=parallel)
+                                   failed_stage_filter, status_list, include_children, parallel=parallel)
                         # The clear screen erased the refresh status lines that
                         # the iteration header overwrites below - print two
                         # disposable lines so the intro itself is preserved
@@ -1186,7 +1245,7 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, incl
             else:
                 print(f"Configuration: Checking ALL builds")
 
-            filter_summary = format_filter_summary(parse_filter_params(filter_params), failed_stage_filter)
+            filter_summary = format_filter_summary(parse_filter_params(filter_params), failed_stage_filter, status_list)
             if filter_summary:
                 print(f"Filters: {filter_summary}")
             else:
@@ -1204,6 +1263,7 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, incl
             builds, job_errors = get_all_builds(server, job_list, limit=build_limit,
                                                 filter_params=filter_params,
                                                 failed_stages_filter=failed_stage_filter,
+                                                status_filter=status_list,
                                                 include_children=include_children,
                                                 fetcher=fetcher, job_fetcher=job_fetcher,
                                                 debug=debug, quiet_mode=False)

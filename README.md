@@ -22,6 +22,7 @@ A unified CLI tool to monitor Jenkins job builds. Supports both one-time reports
 - Show all builds (default)
 - Filter by any parameter (e.g., `DEPLOY_ENV=production`, `ENV=prod`)
 - Filter by failed stage (e.g., `-s "Deploy Application"`) to see only builds failing at a specific pipeline stage
+- Filter by status (e.g., `--status RUNNING`) to see only builds in a given state
 - Multiple filters supported (AND logic within parameter filters, OR logic within stage filters)
 - Includes **running/in-progress** builds, not just finished ones (stage-filtered views show only failed builds)
 
@@ -175,8 +176,9 @@ column identifying the originating pipeline. Watch mode highlights new builds pe
 numbers are only unique within a job). Jobs that cannot be fetched (bad path, no permission)
 are skipped with a `⚠` warning line while the remaining jobs keep being monitored.
 
-> Note: jobs are fetched sequentially each refresh — when watching many jobs, consider
-> increasing `--interval`.
+> Note: jobs are fetched concurrently (`--parallel`, default 4 concurrent requests). When
+> watching many jobs on a busy server, lower `--parallel` or raise `--interval` if you see
+> throttling or connection errors.
 
 ### Including Child Jobs
 
@@ -204,8 +206,10 @@ Child builds are regular rows in the table:
   even when the parent itself is filtered out
 - Failed-stage detection, watch-mode `NEW` markers, JSON/CSV export all include them
 
-> Note: discovering children requires one console fetch per parent build, so expect slightly
-> longer refreshes. Children of children are not followed (one level only).
+> Note: child discovery requires one console fetch per parent build, but these run in
+> parallel (`--parallel`, default 4) and build details come from a single batched API
+> call per job, so refreshes stay fast. Children of children are not followed (one
+> level only).
 
 ## Command-Line Options
 
@@ -225,10 +229,16 @@ Options:
                        Show only builds that failed at this stage
                        (case-insensitive substring match, e.g. -s "Deploy Application")
                        Can be used multiple times (OR logic)
+  --status TEXT        Show only builds with this status (e.g., --status RUNNING)
+                       One of: SUCCESS, FAILURE, UNSTABLE, ABORTED, RUNNING, UNKNOWN
+                       Can be used multiple times or comma-separated (OR logic)
   -c, --include-children
                        Also fetch builds triggered by each build of the watched
                        jobs (child jobs, one level deep). Filters apply to child
                        builds too
+  -p, --parallel INTEGER
+                       Number of concurrent Jenkins API requests (1 = sequential)
+                       [default: 4]. Lower this if the server throttles or errors
   -w, --watch          Enable watch mode (continuous monitoring)
   -i, --interval INT   Watch mode refresh interval in seconds [default: 30]
   --no-verify-ssl      Disable SSL certificate verification
@@ -273,6 +283,27 @@ Options:
 Stage names are matched as **case-insensitive substrings**. Successful, running,
 and aborted builds never have failed stages, so they are excluded when a stage
 filter is active.
+
+### Status Filter Examples
+
+```bash
+# Only running builds (great with watch mode)
+--status RUNNING
+
+# Multiple statuses (OR logic: matches either)
+--status RUNNING,UNSTABLE
+
+# Only failures
+--status FAILURE
+
+# Combine with parameter filters (both must match)
+-f ENV=staging --status RUNNING
+```
+
+Statuses match the reported state; in-progress builds are `RUNNING` even when
+the pipeline has already set a preliminary result mid-run. Note that `-s` stage
+filters only match finished `FAILURE` builds, so combining `-s` with
+`--status RUNNING` yields no results.
 
 ## Usage Examples
 
@@ -525,12 +556,14 @@ Includes columns: job, parent_job, parent_number, number, status, building, time
 - **Running builds**: Builds show as `RUNNING` (blue) until they complete
 - **Filter strategically**: Use `-f` to focus on specific builds (e.g., only production deployments)
 - **Filter by failed stage**: Use `-s "Stage Name"` to see only builds failing at a specific pipeline stage (case-insensitive substring match)
+- **Status filter**: Use `--status RUNNING --watch` to keep an eye on what's currently in flight
 - **Multiple filters**: Combine filters for precise queries (filters use AND logic)
 - **Long history**: Increase `--limit` to see more builds
 - **Fast refresh**: Set `--interval 10` for rapid updates during active development
 - **All builds**: Use `--limit 0` (may be slow for large job histories)
 - **Multiple jobs**: Pass `--job` multiple times (or comma-separated via `JENKINS_JOB`) to watch several pipelines in one terminal; `--limit` applies per job
 - **Child jobs**: Add `--include-children` to also see builds triggered by the watched jobs (e.g. deploy runs triggered by a parent job), grouped under their parent
+- **Performance**: Build details are fetched in one batched API call per job and remaining requests (stages, consoles, children) run in parallel (`--parallel`, default 4 concurrent requests); lower it if Jenkins throttles or errors out
 - **Debug mode**: Use `--debug` to see detailed diagnostic output including build parameters, API responses, and error traces
 - **More examples**: See **[USAGE_EXAMPLES.md](docs/USAGE_EXAMPLES.md)** for practical scenarios
 
@@ -575,6 +608,7 @@ In watch mode, you'll see builds transition from `RUNNING` to their final status
 - Check if wfapi plugin is installed on Jenkins
 - Verify you have permission to access build details
 - Stage names may not be available for all job types
+- Stages that swallow errors (e.g. a `catchError` step that leaves the stage reported as successful) are still detected via their inner flow nodes, matching what the Jenkins Pipeline Overview shows
 
 ## Watch Mode Visual Feedback
 
