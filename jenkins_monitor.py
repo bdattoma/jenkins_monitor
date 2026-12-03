@@ -179,6 +179,18 @@ def get_build_parameters(build_info):
     return parameters
 
 
+def build_status(build_info):
+    """Derive the display status from a build's API info.
+
+    In-progress builds are RUNNING even when the pipeline has already set a
+    preliminary result (UNSTABLE/FAILURE) mid-run. A finished build with no
+    result (unexpected API state) is reported as UNKNOWN rather than guessed.
+    """
+    if build_info.get('building'):
+        return 'RUNNING'
+    return build_info.get('result') or 'UNKNOWN'
+
+
 def get_failed_stages(server, job_name, build_num, debug=False):
     """Get the list of failed stages from a pipeline build"""
     failed_stages = []
@@ -496,9 +508,11 @@ def get_builds(server, job_name, limit=None, filter_params=None, failed_stages_f
     # Pre-compute parameters locally (no HTTP needed)
     entries = [(bi, get_build_parameters(bi)) for bi in build_infos]
 
-    # --- Phase 2: failed stages for FAILURE builds that pass the parameter filters
+    # --- Phase 2: failed stages for FAILURE builds that pass the parameter filters.
+    # Running builds are skipped: wfapi would only return partial stage info,
+    # and a preliminary result set mid-run must not count as final FAILURE.
     stage_nums = [bi['number'] for bi, params in entries
-                  if (bi['result'] or 'RUNNING') == 'FAILURE'
+                  if bi['result'] == 'FAILURE' and not bi.get('building')
                   and matches_filter(params, filters)]
     if stage_nums:
         tasks = [lambda n=n: get_failed_stages(server, job_name, n, debug=debug)
@@ -520,7 +534,7 @@ def get_builds(server, job_name, limit=None, filter_params=None, failed_stages_f
         if not matches_filter(parameters, filters):
             continue
 
-        status = build_info['result'] or 'RUNNING'
+        status = build_status(build_info)
         failed_stages = parent_stages.get(build_info['number'], []) if status == 'FAILURE' else []
 
         if not matches_failed_stage_filter(failed_stages, failed_stages_filter):
@@ -573,9 +587,10 @@ def get_builds(server, job_name, limit=None, filter_params=None, failed_stages_f
                     continue
                 child_infos[key] = info
 
-            # 4c: failed stages for FAILURE children passing the parameter filters
+            # 4c: failed stages for FAILURE children passing the parameter filters.
+            # Running children are skipped (partial stage info, preliminary result).
             stage_keys = [key for key, info in child_infos.items()
-                          if (info['result'] or 'RUNNING') == 'FAILURE'
+                          if info['result'] == 'FAILURE' and not info.get('building')
                           and matches_filter(get_build_parameters(info), filters)]
             if stage_keys:
                 tasks = [lambda k=k: get_failed_stages(server, k[0], k[1], debug=debug)
@@ -596,7 +611,7 @@ def get_builds(server, job_name, limit=None, filter_params=None, failed_stages_f
                 if not matches_filter(child_params, filters):
                     continue
 
-                child_status = child_info['result'] or 'RUNNING'
+                child_status = build_status(child_info)
                 child_failed = child_stages.get((child_job, child_num), []) \
                     if child_status == 'FAILURE' else []
 
