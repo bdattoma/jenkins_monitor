@@ -1,6 +1,6 @@
 # Jenkins Build Monitor
 
-A unified CLI tool to monitor Jenkins job builds. Supports both one-time reports and continuous watch mode with optional parameter filtering.
+A unified CLI tool to monitor Jenkins job builds. Supports both one-time reports and continuous watch mode with optional parameter filtering and multi-job monitoring.
 
 ## Features
 
@@ -8,11 +8,22 @@ A unified CLI tool to monitor Jenkins job builds. Supports both one-time reports
 - **One-time mode**: Generate detailed reports with JSON/CSV export
 - **Watch mode**: Continuous monitoring with auto-refresh and visual status indicators
 
+🔍 **Multi-Job Monitoring**:
+- Watch one or several jobs in a single terminal (`--job team/pipelineA --job team/pipelineB`)
+- Builds from all jobs merged into one table, sorted newest-first, with a Job column
+- A job that can't be fetched (bad path, no permission) is skipped with a warning while the rest keep being monitored
+
+🔗 **Child Job Discovery**:
+- `--include-children` also fetches builds triggered by each watched job's builds (e.g. deploy jobs triggered by a parent pipeline)
+- Child builds are first-class rows: filters, failed-stage detection and watch-mode NEW markers apply to them
+- Shown grouped under their parent build with a `Parent` column
+
 🔍 **Flexible Filtering**:
 - Show all builds (default)
-- Filter by any parameter (e.g., `PROVISION_INFRA=true`, `ENV=prod`)
-- Multiple filters supported (AND logic)
-- Includes **running/in-progress** builds, not just finished ones
+- Filter by any parameter (e.g., `DEPLOY_ENV=production`, `ENV=prod`)
+- Filter by failed stage (e.g., `-s "Deploy Application"`) to see only builds failing at a specific pipeline stage
+- Multiple filters supported (AND logic within parameter filters, OR logic within stage filters)
+- Includes **running/in-progress** builds, not just finished ones (stage-filtered views show only failed builds)
 
 🎨 **Color-coded output**:
 - 🔴 RED = FAILURE
@@ -22,7 +33,7 @@ A unified CLI tool to monitor Jenkins job builds. Supports both one-time reports
 - 🟣 PURPLE = ABORTED
 
 📊 **Comprehensive reporting**:
-- Test environment and cluster type
+- Environment and region parameters
 - Failed pipeline stages (auto-detected)
 - Build duration and timestamps
 - Direct links to Jenkins builds
@@ -82,67 +93,148 @@ Get your API token: Jenkins → User → Configure → API Token
 ### One-Time Report
 
 ```bash
-# Default: last 10 builds (all parameters)
-python jenkins_monitor.py
+# Default: last 10 builds of a job (all parameters)
+python jenkins_monitor.py --job team/my-job
 
 # Filter by parameter
-python jenkins_monitor.py -f PROVISION_INFRA=true
+python jenkins_monitor.py --job team/my-job -f DEPLOY_ENV=production
 
 # Multiple filters (AND logic)
-python jenkins_monitor.py -f PROVISION_INFRA=true -f TEST_ENVIRONMENT=AWS
+python jenkins_monitor.py --job team/my-job -f DEPLOY_ENV=production -f ENV=staging
+
+# Only builds failing at a specific stage (case-insensitive substring match)
+python jenkins_monitor.py --job team/my-job -s "Deploy Application"
+
+# Combine parameter and stage filters
+python jenkins_monitor.py --job team/my-job -f ENV=staging -s "Deploy Application"
 
 # Check last 20 builds
-python jenkins_monitor.py --limit 20
+python jenkins_monitor.py --job team/my-job --limit 20
 
 # Check all builds
-python jenkins_monitor.py --limit 0
+python jenkins_monitor.py --job team/my-job --limit 0
 
 # Save to custom files
-python jenkins_monitor.py --json-file my_report.json --csv-file my_report.csv
+python jenkins_monitor.py --job team/my-job --json-file my_report.json --csv-file my_report.csv
 
 # Don't save files
-python jenkins_monitor.py --no-save
+python jenkins_monitor.py --job team/my-job --no-save
 
 # Enable debug mode for troubleshooting
-python jenkins_monitor.py --debug
+python jenkins_monitor.py --job team/my-job --debug
 ```
 
 ### Watch Mode
 
 ```bash
 # Default: refresh every 30 seconds (all builds)
-python jenkins_monitor.py --watch
+python jenkins_monitor.py --job team/my-job --watch
 
 # Watch with filters
-python jenkins_monitor.py --watch -f PROVISION_INFRA=true
+python jenkins_monitor.py --job team/my-job --watch -f DEPLOY_ENV=production
+
+# Watch only builds failing at a specific stage
+python jenkins_monitor.py --job team/my-job --watch -s "Deploy Application"
+
+# Watch multiple jobs at once
+python jenkins_monitor.py --job team/pipelineA --job team/pipelineB --watch
+
+# Include child jobs triggered by the watched jobs (e.g. parent -> child builds)
+python jenkins_monitor.py --job team/parent-pipeline --include-children --watch
 
 # Custom refresh interval (60 seconds)
-python jenkins_monitor.py --watch --interval 60
+python jenkins_monitor.py --job team/my-job --watch --interval 60
 
 # Watch last 20 builds with filters
-python jenkins_monitor.py --watch --limit 20 -f PROVISION_INFRA=true
+python jenkins_monitor.py --job team/my-job --watch --limit 20 -f DEPLOY_ENV=production
 
 # Exit with Ctrl+C
 ```
+
+### Watching Multiple Jobs
+
+```bash
+# Pass --job multiple times
+python jenkins_monitor.py --job team/pipelineA --job team/pipelineB --watch
+
+# Or via environment variable (comma-separated)
+export JENKINS_JOB="team/pipelineA,team/pipelineB"
+python jenkins_monitor.py --watch
+
+# All filters and --limit apply to every job (--limit is per job)
+python jenkins_monitor.py \
+  --job team/pipelineA \
+  --job team/pipelineB \
+  -f ENV=staging \
+  -s "Deploy Application" \
+  --limit 20
+```
+
+Builds from all jobs are shown in a **single merged table** sorted newest-first, with a `Job`
+column identifying the originating pipeline. Watch mode highlights new builds per job (build
+numbers are only unique within a job). Jobs that cannot be fetched (bad path, no permission)
+are skipped with a `⚠` warning line while the remaining jobs keep being monitored.
+
+> Note: jobs are fetched sequentially each refresh — when watching many jobs, consider
+> increasing `--interval`.
+
+### Including Child Jobs
+
+```bash
+# Watch a parent job and everything it triggers
+python jenkins_monitor.py --job team/parent-pipeline --include-children --watch
+
+# Only child builds failing at the deploy application stage
+python jenkins_monitor.py --job team/parent-pipeline -c -s "Deploy Application"
+
+# Combined with parameter filters
+python jenkins_monitor.py --job team/parent-pipeline --include-children \
+  -f ENV=staging
+```
+
+With `--include-children` (short: `-c`), each fetched build's console output is parsed for
+triggered builds (`Starting building: ...` / `Triggering a new build of ...` lines), and those
+child builds are fetched too — **one level deep**. This works for pipeline `build` steps and
+parameterized triggers, on any Jenkins without extra plugins.
+
+Child builds are regular rows in the table:
+- They carry a `Parent` column (e.g. `parent-pipeline #527`) and are grouped directly below
+  their parent build
+- Parameter filters (`-f`) and failed-stage filters (`-s`) apply to them like any other build —
+  even when the parent itself is filtered out
+- Failed-stage detection, watch-mode `NEW` markers, JSON/CSV export all include them
+
+> Note: discovering children requires one console fetch per parent build, so expect slightly
+> longer refreshes. Children of children are not followed (one level only).
 
 ## Command-Line Options
 
 ```
 Options:
   --url TEXT           Jenkins server URL [env: JENKINS_URL]
-  --job TEXT           Jenkins job name [env: JENKINS_JOB]
+  --job TEXT           Jenkins job path to monitor (required) [env: JENKINS_JOB]
+                       Can be used multiple times to watch several jobs at once
+                       JENKINS_JOB also supports comma-separated job paths
   --user TEXT          Jenkins username (required) [env: JENKINS_USER]
   --token TEXT         Jenkins API token (required) [env: JENKINS_TOKEN]
   -l, --limit INTEGER  Number of builds to check (0 = all) [default: 10]
-  -f, --filter TEXT    Filter builds by parameter (e.g., -f PROVISION_INFRA=true)
+  -f, --filter TEXT    Filter builds by parameter (e.g., -f DEPLOY_ENV=production)
                        Can be used multiple times for multiple filters
                        If not specified, shows all builds
+  -s, --failed-stage TEXT
+                       Show only builds that failed at this stage
+                       (case-insensitive substring match, e.g. -s "Deploy Application")
+                       Can be used multiple times (OR logic)
+  -c, --include-children
+                       Also fetch builds triggered by each build of the watched
+                       jobs (child jobs, one level deep). Filters apply to child
+                       builds too
   -w, --watch          Enable watch mode (continuous monitoring)
   -i, --interval INT   Watch mode refresh interval in seconds [default: 30]
   --no-verify-ssl      Disable SSL certificate verification
   --save/--no-save     Save results to JSON/CSV (one-time mode) [default: save]
-  --json-file TEXT     JSON output filename [default: jenkins_builds_install_cluster.json]
-  --csv-file TEXT      CSV output filename [default: jenkins_builds_install_cluster.csv]
+  --json-file TEXT     JSON output filename [default: jenkins_builds_status.json]
+  --csv-file TEXT      CSV output filename [default: jenkins_builds_status.csv]
   -d, --debug          Enable debug mode with verbose output (one-time mode)
   --help               Show this message and exit
 ```
@@ -151,16 +243,36 @@ Options:
 
 ```bash
 # Single filter
--f PROVISION_INFRA=true
+-f DEPLOY_ENV=production
 
 # Multiple filters (all must match)
--f PROVISION_INFRA=true -f TEST_ENVIRONMENT=AWS
+-f DEPLOY_ENV=production -f ENV=staging
 
 # Any parameter name
 -f ENV=production
--f CLUSTER_TYPE=selfmanaged
+-f REGION=us-east-1
 -f CUSTOM_PARAM=value
 ```
+
+### Failed Stage Filter Examples
+
+```bash
+# Only builds that failed at the deploy application stage
+-s "Deploy Application"
+
+# Substring matching (also matches "Deploy Application (EU)" etc.)
+-s deploy
+
+# Multiple stage filters (OR logic: matches either stage)
+-s "Deploy Application" -s "Test"
+
+# Combine with parameter filters (both must match)
+-f ENV=staging -s "Deploy Application"
+```
+
+Stage names are matched as **case-insensitive substrings**. Successful, running,
+and aborted builds never have failed stages, so they are excluded when a stage
+filter is active.
 
 ## Usage Examples
 
@@ -168,33 +280,34 @@ Options:
 
 ```bash
 # All builds (no filtering)
-python jenkins_monitor.py --user=myuser --token=mytoken
+python jenkins_monitor.py --user=myuser --token=mytoken --job team/my-job
 
 # Filter by parameter
-python jenkins_monitor.py --user=myuser --token=mytoken -f PROVISION_INFRA=true
+python jenkins_monitor.py --user=myuser --token=mytoken --job team/my-job -f DEPLOY_ENV=production
 
 # Multiple filters
-python jenkins_monitor.py --user=myuser --token=mytoken \
-  -f PROVISION_INFRA=true \
-  -f TEST_ENVIRONMENT=AWS
+python jenkins_monitor.py --user=myuser --token=mytoken --job team/my-job \
+  -f DEPLOY_ENV=production \
+  -f ENV=staging
 ```
 
 ### Watch Mode Examples
 
 ```bash
 # Watch all builds
-python jenkins_monitor.py --user=myuser --token=mytoken --watch
+python jenkins_monitor.py --user=myuser --token=mytoken --job team/my-job --watch
 
 # Watch filtered builds
-python jenkins_monitor.py --user=myuser --token=mytoken --watch \
-  -f PROVISION_INFRA=true
+python jenkins_monitor.py --user=myuser --token=mytoken --job team/my-job --watch \
+  -f DEPLOY_ENV=production
 
 # Custom settings
 python jenkins_monitor.py --user=myuser --token=mytoken \
+  --job team/my-job \
   --watch \
   --interval=15 \
   --limit=30 \
-  -f PROVISION_INFRA=true
+  -f DEPLOY_ENV=production
 ```
 
 ### Using Environment Variables
@@ -210,31 +323,54 @@ export JENKINS_JOB=my-team/my-job
 python jenkins_monitor.py
 
 # With filters
-python jenkins_monitor.py -f PROVISION_INFRA=true
+python jenkins_monitor.py -f DEPLOY_ENV=production
 
 # Enable watch mode
+python jenkins_monitor.py --watch
+
+# Multiple jobs via env var (comma-separated)
+export JENKINS_JOB="my-team/pipelineA,my-team/pipelineB"
 python jenkins_monitor.py --watch
 ```
 
 ### Advanced Filtering
 
 ```bash
-# Find all production builds with infrastructure provisioning
+# Find all production deployment builds
 python jenkins_monitor.py \
-  -f PROVISION_INFRA=true \
-  -f TEST_ENVIRONMENT=production \
+  --job team/my-job \
+  -f DEPLOY_ENV=production \
+  -f ENV=production \
   --limit 50
 
-# Watch Azure self-managed clusters
+# Watch builds in a specific region
 python jenkins_monitor.py --watch \
-  -f TEST_ENVIRONMENT=AZURE \
-  -f CLUSTER_TYPE=selfmanaged
+  --job team/my-job \
+  -f ENV=prod \
+  -f REGION=us-east-1
+```
+
+### Filtering by Failed Stage
+
+```bash
+# Only builds failing at the deploy application stage
+python jenkins_monitor.py --job team/my-job -s "Deploy Application"
+
+# Staging builds failing at the deploy application stage, last 50 builds
+python jenkins_monitor.py \
+  --job team/my-job \
+  -f ENV=staging \
+  -s "Deploy Application" \
+  --limit 50
+
+# Watch mode: only failures at the deploy application stage
+python jenkins_monitor.py --watch --job team/my-job -s "Deploy Application"
 ```
 
 ### Disable SSL Verification (Self-Signed Certs)
 
 ```bash
-python jenkins_monitor.py --user=myuser --token=mytoken --no-verify-ssl
+python jenkins_monitor.py --user=myuser --token=mytoken --job team/my-job --no-verify-ssl
 ```
 
 ### Different Jenkins Job
@@ -253,16 +389,21 @@ python jenkins_monitor.py \
 ```
 Connected to Jenkins 2.528.1
 Authenticated as: John Smith
-Configuration: Checking last 10 builds (use --limit=0 for all builds)
-Filters: PROVISION_INFRA=true
+Jobs (2):
+  - team/my-test-job
+  - team/other-job
+Configuration: Checking last 10 builds per job (use --limit=0 for all builds)
+Child Jobs: Included (builds triggered by the watched jobs)
+Filters: DEPLOY_ENV=production
 ====================================================================================================
 
-#        Status       Test Env             Cluster Type         Failed Stage                   Started              Duration     URL
-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-12141    RUNNING      AWS                  selfmanaged          -                              2026-04-22 15:30:33  N/A          https://jenkins.example.com/job/team/job/my-test-job/12141/
-12140    SUCCESS      Cloud-A              selfmanaged          -                              2026-04-22 15:29:58  2145.32s     https://jenkins.example.com/job/team/job/my-test-job/12140/
-12138    FAILURE      AWS                  selfmanaged          Provisioning, Setup...         2026-04-22 15:02:09  399.86s      https://jenkins.example.com/job/team/job/my-test-job/12138/
-12135    SUCCESS      Managed-Cloud        managed              -                              2026-04-22 12:08:11  2224.94s     https://jenkins.example.com/job/team/job/my-test-job/12135/
+#        Job                 Parent               Status       Env                  Region               Failed Stage                   Started              Duration     URL
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+12141    my-test-job         -                    RUNNING      staging              us-east-1            -                              2026-04-22 15:30:33  N/A          https://jenkins.example.com/job/team/job/my-test-job/12141/
+12140    my-test-job         -                    SUCCESS      Cloud-A              us-east-1            -                              2026-04-22 15:29:58  2145.32s     https://jenkins.example.com/job/team/job/my-test-job/12140/
+12138    my-test-job         -                    FAILURE      staging              us-east-1            Build, Test...                2026-04-22 15:02:09  399.86s      https://jenkins.example.com/job/team/job/my-test-job/12138/
+42       deploy-service      my-test-job #12138   FAILURE      staging              us-east-1            Deploy Application             2026-04-22 15:05:00  288.12s      https://jenkins.example.com/job/team/job/deploy-service/42/
+12127    other-job           -                    SUCCESS      Managed-Cloud        eu-west-1            -                              2026-04-22 12:08:11  2224.94s     https://jenkins.example.com/job/team/job/other-job/12127/
 
 ====================================================================================================
 Summary:
@@ -276,15 +417,26 @@ FAILED BUILDS DETAILS:
 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 Build #12138
+  Job: team/my-test-job
   URL: https://jenkins.example.com/job/team/job/my-test-job/12138/
-  Failed Stage(s): Provisioning, Setup Authentication, Deploy Services
-  Test Environment: AWS
-  Cluster Type: selfmanaged
+  Failed Stage(s): Build, Test, Package
+  Env: staging
+  Region: us-east-1
   Started: 2026-04-22 15:02:09
   Duration: 399.86s
 
-Results saved to: jenkins_builds_PROVISION_INFRA.json
-Results saved to CSV: jenkins_builds_PROVISION_INFRA.csv
+Build #42
+  Job: team/deploy-service
+  Parent Build: team/my-test-job #12138
+  URL: https://jenkins.example.com/job/team/job/deploy-service/42/
+  Failed Stage(s): Deploy Application
+  Env: staging
+  Region: us-east-1
+  Started: 2026-04-22 15:05:00
+  Duration: 288.12s
+
+Results saved to: jenkins_builds_DEPLOY_ENV.json
+Results saved to CSV: jenkins_builds_DEPLOY_ENV.csv
 ```
 
 ### Watch Mode
@@ -293,8 +445,12 @@ Results saved to CSV: jenkins_builds_PROVISION_INFRA.csv
 JENKINS BUILD MONITOR - WATCH MODE
 Jenkins: 2.528.1
 User: John Smith
-Job: team/my-test-job
-Showing: Last 10 builds with PROVISION_INFRA=true
+Jobs (2):
+  - team/my-test-job
+  - team/other-job
+Showing: Last 10 builds per job
+Child Jobs: Included (builds triggered by the watched jobs)
+Filters: DEPLOY_ENV=production
 Refresh interval: 30 seconds
 
 Press Ctrl+C to exit
@@ -302,10 +458,12 @@ Press Ctrl+C to exit
 Last updated: 2026-04-22 14:30:45 | Iteration: 5
 ====================================================================================================================================================================================
 
-NEW  #        Status       Test Env             Cluster Type         Failed Stage                   Started              Duration     URL
-NEW  12141    RUNNING      AWS                  selfmanaged          -                              2026-04-22 15:30:33  N/A          https://jenkins.example.com/job/team/job/my-test-job/12141/
-     12140    SUCCESS      Cloud-A              selfmanaged          -                              2026-04-22 15:29:58  2145.32s     https://jenkins.example.com/job/team/job/my-test-job/12140/
-     12138    FAILURE      AWS                  selfmanaged          Provisioning, Setup...         2026-04-22 15:02:09  399.86s      https://jenkins.example.com/job/team/job/my-test-job/12138/
+NEW  #        Job                 Parent               Status       Env                  Region               Failed Stage                   Started              Duration     URL
+NEW  12141    my-test-job         -                    RUNNING      staging              us-east-1            -                              2026-04-22 15:30:33  N/A          https://jenkins.example.com/job/team/job/my-test-job/12141/
+     12140    my-test-job         -                    SUCCESS      Cloud-A              us-east-1            -                              2026-04-22 15:29:58  2145.32s     https://jenkins.example.com/job/team/job/my-test-job/12140/
+     12138    my-test-job         -                    FAILURE      staging              us-east-1            Build, Test...                2026-04-22 15:02:09  399.86s      https://jenkins.example.com/job/team/job/my-test-job/12138/
+     42       deploy-service      my-test-job #12138   FAILURE      staging              us-east-1            Deploy Application             2026-04-22 15:05:00  288.12s      https://jenkins.example.com/job/team/job/deploy-service/42/
+     12127    other-job           -                    SUCCESS      Managed-Cloud        eu-west-1            -                              2026-04-22 12:08:11  2224.94s     https://jenkins.example.com/job/team/job/other-job/12127/
 
 ====================================================================================================================================================================================
 Summary: FAILURE: 1 | RUNNING: 1 | SUCCESS: 8 | Total: 10
@@ -320,6 +478,10 @@ Refreshing in 30 seconds... (Press Ctrl+C to exit)
 ```json
 [
   {
+    "job": "team/my-test-job",
+    "job_display": "my-test-job",
+    "parent_job": null,
+    "parent_number": null,
     "number": 12138,
     "status": "FAILURE",
     "building": false,
@@ -327,29 +489,48 @@ Refreshing in 30 seconds... (Press Ctrl+C to exit)
     "duration": 399860,
     "url": "https://jenkins.example.com/job/team/job/my-test-job/12138/",
     "parameters": {
-      "PROVISION_INFRA": "true",
-      "TEST_ENVIRONMENT": "AWS",
-      "CLUSTER_TYPE": "selfmanaged"
+      "DEPLOY_ENV": "production",
+      "ENV": "staging",
+      "REGION": "us-east-1"
     },
-    "failed_stages": ["Provisioning", "Setup Authentication", "Deploy Services"]
+    "failed_stages": ["Build", "Test", "Package"]
+  },
+  {
+    "job": "team/deploy-service",
+    "job_display": "deploy-service",
+    "parent_job": "team/my-test-job",
+    "parent_number": 12138,
+    "number": 42,
+    "status": "FAILURE",
+    "building": false,
+    "timestamp": 1745503500000,
+    "duration": 288120,
+    "url": "https://jenkins.example.com/job/team/job/deploy-service/42/",
+    "parameters": {
+      "ENV": "staging",
+      "REGION": "us-east-1"
+    },
+    "failed_stages": ["Deploy Application"]
   }
 ]
 ```
 
 ### CSV Format
-Includes columns: number, status, building, timestamp, started_datetime, duration_seconds, url, test_environment, cluster_type, failed_stages, and all other job parameters.
+Includes columns: job, parent_job, parent_number, number, status, building, timestamp, started_datetime, duration_seconds, url, env, region, failed_stages, and all other job parameters.
 
 ## Tips
 
 - **First run**: Use one-time mode without filters to see all builds
 - **Active monitoring**: Use watch mode during deployments to see builds complete in real-time
 - **Running builds**: Builds show as `RUNNING` (blue) until they complete
-- **Filter strategically**: Use `-f` to focus on specific builds (e.g., only infrastructure provisioning)
+- **Filter strategically**: Use `-f` to focus on specific builds (e.g., only production deployments)
+- **Filter by failed stage**: Use `-s "Stage Name"` to see only builds failing at a specific pipeline stage (case-insensitive substring match)
 - **Multiple filters**: Combine filters for precise queries (filters use AND logic)
 - **Long history**: Increase `--limit` to see more builds
 - **Fast refresh**: Set `--interval 10` for rapid updates during active development
 - **All builds**: Use `--limit 0` (may be slow for large job histories)
-- **Multiple jobs**: Run multiple instances in different terminals
+- **Multiple jobs**: Pass `--job` multiple times (or comma-separated via `JENKINS_JOB`) to watch several pipelines in one terminal; `--limit` applies per job
+- **Child jobs**: Add `--include-children` to also see builds triggered by the watched jobs (e.g. deploy runs triggered by a parent job), grouped under their parent
 - **Debug mode**: Use `--debug` to see detailed diagnostic output including build parameters, API responses, and error traces
 - **More examples**: See **[USAGE_EXAMPLES.md](docs/USAGE_EXAMPLES.md)** for practical scenarios
 
@@ -369,6 +550,17 @@ Includes columns: number, status, building, timestamp, started_datetime, duratio
 - Verify the job path is correct (e.g., `team/project/job`)
 - Check filter parameter names match exactly (case-sensitive)
 - Increase `--limit` to check more builds
+
+### One of the Jobs Fails to Fetch
+- The job is skipped with a `⚠` warning line; the remaining jobs keep being monitored
+- Verify the job path is correct and you have permission to access it
+- Fix the path (or remove that `--job`) and the warning disappears on the next refresh
+
+### Child Jobs Not Detected
+- Child discovery parses the parent build's console for `Starting building: ...` / `Triggering a new build of ...` lines — check the parent build's console in Jenkins to confirm those lines exist
+- Jobs started in ways that don't log these lines (e.g. external schedulers, webhooks) are not discovered
+- Children of children are not followed (one level only)
+- Run with `--debug` to see which child builds were found
 
 ### Running Builds
 
@@ -402,7 +594,7 @@ Watch mode includes dynamic status indicators to provide real-time feedback:
 ```
 Last updated: 2026-04-22 14:30:45 | Iteration: 5 | ✓ Last refresh successful
 ============================================================================================
-NEW  #        Status       Test Env             Cluster Type
+NEW  #        Status       Env                  Region
      12135    RUNNING      staging              kubernetes-aws
 
 ⠋ Next refresh in 25 seconds... (Press Ctrl+C to exit)

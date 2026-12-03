@@ -89,15 +89,15 @@ Jenkins: 2.528.1
 User: John Smith
 Job: team/my-test-job
 Showing: Last 10 builds
-Filters: PROVISION_INFRA=true
+Filters: DEPLOY_ENV=production
 Refresh interval: 30 seconds
 
 Last updated: 2026-04-22 14:30:45 | Iteration: 5 | ✓ Last refresh successful
 ====================================================================================================================================================================================
 
-NEW  #        Status       Test Env             Cluster Type         Failed Stage                   Started              Duration     URL
-     12141    RUNNING      AWS                  selfmanaged          -                              2026-04-22 15:30:33  N/A          https://jenkins.example.com/job/team/job/my-test-job/12141/
-     12140    FAILURE      Cloud-A              managed              Provisioning                   2026-04-22 15:02:09  399.86s      https://jenkins.example.com/job/team/job/my-test-job/12140/
+NEW  #        Status       Env                  Region               Failed Stage                   Started              Duration     URL
+     12141    RUNNING      staging              us-east-1            -                              2026-04-22 15:30:33  N/A          https://jenkins.example.com/job/team/job/my-test-job/12141/
+     12140    FAILURE      Cloud-A              eu-west-1            Test                           2026-04-22 15:02:09  399.86s      https://jenkins.example.com/job/team/job/my-test-job/12140/
 
 ⠋ Next refresh in 25 seconds... (Press Ctrl+C to exit)
 ```
@@ -116,8 +116,8 @@ Last updated: 2026-04-22 14:31:45 | Iteration: 7 | ✗ Refresh failed: HTTPSConn
 ====================================================================================================================================================================================
 
 # Previous data still displayed
-     12141    SUCCESS      AWS                  selfmanaged          -                              2026-04-22 15:30:33  2145.32s     https://jenkins.example.com/job/team/job/my-test-job/12141/
-     12140    FAILURE      Cloud-A              managed              Provisioning                   2026-04-22 15:02:09  399.86s      https://jenkins.example.com/job/team/job/my-test-job/12140/
+     12141    SUCCESS      staging              us-east-1            -                              2026-04-22 15:30:33  2145.32s     https://jenkins.example.com/job/team/job/my-test-job/12141/
+     12140    FAILURE      Cloud-A              eu-west-1            Test                           2026-04-22 15:02:09  399.86s      https://jenkins.example.com/job/team/job/my-test-job/12140/
 
 ⠋ Next refresh in 28 seconds... (Press Ctrl+C to exit)
 ```
@@ -142,7 +142,7 @@ Last updated: 2026-04-22 14:31:45 | Iteration: 7 | ✗ Refresh failed: HTTPSConn
 When using fast refresh intervals (e.g., `--interval 5`):
 
 ```bash
-python jenkins_monitor.py --watch --interval 5
+python jenkins_monitor.py --job team/my-job --watch --interval 5
 ```
 
 You'll see rapid status transitions:
