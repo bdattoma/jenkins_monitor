@@ -11,6 +11,7 @@ Jenkins Build Monitor - Unified script with one-time and watch modes
 """
 
 import jenkins
+import requests
 import json
 import os
 import urllib3
@@ -19,6 +20,8 @@ import time
 import sys
 import csv
 import click
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 # Disable SSL warnings when SSL verification is disabled
@@ -89,6 +92,80 @@ class RefreshStatus:
             return ""
 
 
+def debug_log(message):
+    """Print a debug line, prefixed with the thread name when off the main thread"""
+    thread_name = threading.current_thread().name
+    if thread_name != 'MainThread':
+        print(f"[{thread_name}] {message}")
+    else:
+        print(message)
+
+
+class ThreadedJenkinsServer:
+    """Jenkins connection proxy that gives each thread its own connection.
+
+    python-jenkins wraps a single requests.Session, which is not guaranteed
+    thread-safe; concurrent workers must not share one connection.
+    """
+
+    def __init__(self, url, username=None, password=None, verify_ssl=True):
+        self._connection_args = (url, username, password)
+        self._verify_ssl = verify_ssl
+        self._local = threading.local()
+
+    def _connection(self):
+        conn = getattr(self._local, 'conn', None)
+        if conn is None:
+            conn = jenkins.Jenkins(*self._connection_args)
+            conn._session.verify = self._verify_ssl
+            self._local.conn = conn
+        return conn
+
+    def __getattr__(self, name):
+        # Delegate everything (get_job_info, get_build_info, _session, server, ...)
+        # to this thread's connection
+        if name.startswith('__'):
+            raise AttributeError(name)
+        return getattr(self._connection(), name)
+
+
+class ParallelFetcher:
+    """Runs fetch tasks on a shared thread pool.
+
+    The pool (and its worker threads) is created lazily and kept alive for the
+    process lifetime, so per-thread Jenkins connections are reused across
+    watch-mode refreshes. With parallel=1 (or a single task) everything runs
+    inline on the calling thread, sequentially.
+    """
+
+    def __init__(self, parallel=1):
+        self.parallel = max(1, parallel)
+        self._executor = None
+
+    def run(self, tasks, debug=False):
+        """Run callables, returning a list of (result, exception) tuples in input order"""
+        if self.parallel == 1 or len(tasks) <= 1:
+            results = []
+            for task in tasks:
+                try:
+                    results.append((task(), None))
+                except Exception as e:
+                    results.append((None, e))
+            return results
+
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(
+                max_workers=self.parallel, thread_name_prefix='fetch')
+        futures = [self._executor.submit(task) for task in tasks]
+        results = []
+        for future in futures:
+            try:
+                results.append((future.result(), None))
+            except Exception as e:
+                results.append((None, e))
+        return results
+
+
 def get_build_parameters(build_info):
     """Extract parameters from a build"""
     parameters = {}
@@ -111,33 +188,83 @@ def get_failed_stages(server, job_name, build_num, debug=False):
         base_url = server.server.rstrip('/')
         job_name_api = '/job/'.join(job_name.split('/'))
         stages_url = f"{base_url}/job/{job_name_api}/{build_num}/wfapi/describe"
-        response = server._session.get(stages_url)
+        # Go through python-jenkins' request machinery so authentication and
+        # SSL settings are applied (a raw session.get() would be anonymous)
+        req = requests.Request('GET', stages_url)
+        response = server.jenkins_request(req, add_crumb=False)
 
         if debug:
-            print(f"  wfapi URL: {stages_url}")
-            print(f"  wfapi status: {response.status_code}")
+            debug_log(f"  wfapi URL: {stages_url}")
+            debug_log(f"  wfapi status: {response.status_code}")
 
         if response.status_code == 200:
             stages_data = response.json()
+            stages = stages_data.get('stages', [])
 
             if debug:
-                print(f"  wfapi stages found: {len(stages_data.get('stages', []))}")
+                debug_log(f"  wfapi stages found: {len(stages)}")
 
-            for stage in stages_data.get('stages', []):
+            for stage in stages:
                 stage_name = stage.get('name')
                 stage_status = stage.get('status')
 
                 if debug:
-                    print(f"    - {stage_name}: {stage_status}")
+                    debug_log(f"    - {stage_name}: {stage_status}")
 
                 if stage_status in ['FAILED', 'FAILURE']:
                     failed_stages.append(stage_name)
 
+            # ------------------------------------------------------------------
+            # TEMPORARY WORKAROUND - remove once the Jenkins pipelines are
+            # fixed to propagate failures to their stages.
+            #
+            # Some pipelines wrap failing steps in catchError(): the stage
+            # then finishes with wfapi status SUCCESS even though an inner
+            # flow node ("Error signal") is FAILED, and the error is only
+            # re-raised in a later stage (where wfapi attributes it instead).
+            # Jenkins' own Pipeline Overview marks such a stage as failed,
+            # so we do the same: fetch the node-level wfapi describe for the
+            # stages preceding the first run-level FAILED stage (that is
+            # where catchError swallows errors) and treat a stage as failed
+            # when any of its inner stageFlowNodes has FAILED status.
+            # ------------------------------------------------------------------
+            first_failed_idx = next(
+                (i for i, s in enumerate(stages)
+                 if s.get('status') in ('FAILED', 'FAILURE')),
+                len(stages))
+            for stage in stages[:first_failed_idx]:
+                stage_id = stage.get('id')
+                if not stage_id:
+                    continue
+                try:
+                    node_url = (f"{base_url}/job/{job_name_api}/{build_num}"
+                                f"/execution/node/{stage_id}/wfapi/describe")
+                    node_response = server.jenkins_request(
+                        requests.Request('GET', node_url), add_crumb=False)
+                    if node_response.status_code != 200:
+                        continue
+                    node_data = node_response.json()
+                    inner_failed = [n for n in node_data.get('stageFlowNodes', [])
+                                    if n.get('status') in ('FAILED', 'FAILURE')]
+                    if inner_failed and stage.get('name') not in failed_stages:
+                        if debug:
+                            for n in inner_failed:
+                                debug_log(f"    - {stage.get('name')}: caught error "
+                                          f"in inner node '{n.get('name')}'")
+                        failed_stages.append(stage.get('name'))
+                except Exception as e:
+                    if debug:
+                        debug_log(f"  Node describe failed for stage "
+                                  f"'{stage.get('name')}': {type(e).__name__}: {e}")
+
             if failed_stages:
+                # Keep the original stage order for display
+                order = {s.get('name'): i for i, s in enumerate(stages)}
+                failed_stages.sort(key=lambda name: order.get(name, len(order)))
                 return failed_stages
     except Exception as e:
         if debug:
-            print(f"  wfapi method failed: {type(e).__name__}: {e}")
+            debug_log(f"  wfapi method failed: {type(e).__name__}: {e}")
 
     # Method 2: Parse console output for stage failures
     try:
@@ -189,10 +316,10 @@ def get_triggered_builds(server, job_name, build_num, debug=False):
                     seen.add(key)
                     child_builds.append(key)
                     if debug:
-                        print(f"    Child build found: {child_job} #{child_num}")
+                        debug_log(f"    Child build found: {child_job} #{child_num}")
     except Exception as e:
         if debug:
-            print(f"  Child build discovery failed for #{build_num}: {type(e).__name__}: {e}")
+            debug_log(f"  Child build discovery failed for #{build_num}: {type(e).__name__}: {e}")
     return child_builds
 
 
@@ -263,9 +390,74 @@ def format_filter_summary(filters, stage_filters):
     return ' | '.join(parts) if parts else None
 
 
+def fetch_job_builds(server, job_name, limit, fetcher, debug=False):
+    """Fetch details for the last `limit` builds of a job.
+
+    Prefers a single batched API call (Jenkins tree query with a {0,N} range),
+    which replaces one HTTP round-trip per build. Falls back to listing build
+    numbers and fetching details in parallel when the batched call is not
+    supported by the server.
+
+    Returns a list of build-info dicts, newest first.
+
+    Raises:
+        jenkins.NotFoundException: If the job does not exist / is not readable
+    """
+    fields = ('number', 'result', 'building', 'timestamp', 'duration', 'url',
+              'actions[_class,parameters[name,value]]')
+    base_url = server.server.rstrip('/')
+    job_path = '/job/'.join(job_name.split('/'))
+    range_suffix = f'{{0,{limit}}}' if limit else ''
+    # Jenkins caps the 'builds' tree to the 100 newest builds; 'allBuilds'
+    # covers older ones (at a higher server cost, like the old behavior)
+    array = 'allBuilds' if (not limit or limit > 100) else 'builds'
+    tree = f"{array}[{','.join(fields)}]{range_suffix}"
+
+    builds = None
+    try:
+        # Go through python-jenkins' request machinery so authentication and
+        # SSL settings are applied (a raw session.get() would be anonymous)
+        req = requests.Request('GET', f"{base_url}/job/{job_path}/api/json",
+                               params={'tree': tree})
+        response = server.jenkins_request(req, add_crumb=False)
+        if response.status_code == 200:
+            builds = response.json().get(array, [])
+            if limit:
+                builds = builds[:limit]
+        else:
+            raise jenkins.JenkinsException(
+                f"Batched build fetch returned HTTP {response.status_code}")
+    except jenkins.NotFoundException:
+        raise
+    except Exception as e:
+        if debug:
+            debug_log(f"  Batched build fetch failed ({type(e).__name__}: {e}), "
+                      f"falling back to per-build requests")
+
+    if builds is None:
+        # Fallback: list build numbers (cheap), then fetch details in parallel
+        job_info = server.get_job_info(job_name, fetch_all_builds=not limit or limit > 100)
+        numbers = [b['number'] for b in job_info.get('builds', [])]
+        if limit:
+            numbers = numbers[:limit]
+        tasks = [lambda n=n: server.get_build_info(job_name, n) for n in numbers]
+        results = fetcher.run(tasks, debug=debug)
+        builds = [info for info, err in results if err is None]
+        if debug:
+            skipped = [err for _, err in results if err is not None]
+            for err in skipped:
+                debug_log(f"  Error fetching build details: {err}")
+
+    return builds
+
+
 def get_builds(server, job_name, limit=None, filter_params=None, failed_stages_filter=None,
-               include_children=False, debug=False, quiet_mode=False):
+               include_children=False, fetcher=None, debug=False, quiet_mode=False):
     """Get builds for a single job, optionally filtered by parameters and/or failed stages
+
+    Fetches build details in a single batched API call and runs the remaining
+    HTTP requests (failed stages, child discovery, child details) in parallel
+    via `fetcher`.
 
     Args:
         failed_stages_filter: List of failed stage names to filter by (case-insensitive
@@ -273,137 +465,159 @@ def get_builds(server, job_name, limit=None, filter_params=None, failed_stages_f
                               matching stage are excluded.
         include_children: If True, also fetch builds triggered by each build of this job
                           (child jobs, one level deep). Filters apply to child builds too.
+        fetcher: ParallelFetcher used to run HTTP requests concurrently
         quiet_mode: If True, suppress normal output (used when orchestrating multiple jobs)
         debug: If True, show extra debug information
 
     Raises:
         jenkins.JenkinsException: If the job cannot be accessed (bad path, no permission, ...)
     """
-    job_info = server.get_job_info(job_name, depth=1)
+    if fetcher is None:
+        fetcher = ParallelFetcher(parallel=1)
 
-    if not quiet_mode:
-        print(f"Job Name: {job_info['name']}")
-        print(f"Job URL: {job_info['url']}")
-        print(f"Total Builds Available: {len(job_info['builds'])}")
-
-    if limit is not None and limit > 0:
-        builds_to_check = job_info['builds'][:limit]
-        if not quiet_mode:
-            print(f"Build Limit: {limit} (only checking the last {limit} builds)")
-    else:
-        builds_to_check = job_info['builds']
-        if not quiet_mode:
-            print(f"Build Limit: None (checking ALL builds)")
-
-    # Parse filter parameters
     filters = parse_filter_params(filter_params)
     filter_summary = format_filter_summary(filters, failed_stages_filter)
 
-    if not quiet_mode:
-        if filter_summary:
-            print(f"Filters: {filter_summary}")
-        else:
-            print(f"Filters: None (showing all builds)")
-        print("=" * 100)
-
-    filtered_builds = []
-
-    if not quiet_mode:
-        if filter_summary:
-            print(f"\nFetching build details and filtering by {filter_summary}...")
-        else:
-            print(f"\nFetching build details (no filters, all builds)...")
-        print(f"Processing {len(builds_to_check)} builds...\n")
+    # --- Phase 1: batch-fetch details for the builds to check (one API call)
+    build_infos = fetch_job_builds(server, job_name, limit, fetcher, debug=debug)
 
     # Short display name for tables (last path segment)
     job_display = job_name.rstrip('/').split('/')[-1]
 
-    for idx, build in enumerate(builds_to_check, 1):
-        build_num = build['number']
+    if not quiet_mode:
+        print(f"Job Name: {job_display}")
+        print(f"Builds Fetched: {len(build_infos)}")
+        if limit is not None and limit > 0:
+            print(f"Build Limit: {limit} (only checking the last {limit} builds)")
+        if filter_summary:
+            print(f"Filters: {filter_summary}")
+        print("=" * 100)
 
-        if not quiet_mode and idx % 10 == 0:
-            print(f"Processed {idx}/{len(builds_to_check)} builds...")
+    # Pre-compute parameters locally (no HTTP needed)
+    entries = [(bi, get_build_parameters(bi)) for bi in build_infos]
 
-        try:
-            build_info = server.get_build_info(job_name, build_num)
-            parameters = get_build_parameters(build_info)
+    # --- Phase 2: failed stages for FAILURE builds that pass the parameter filters
+    stage_nums = [bi['number'] for bi, params in entries
+                  if (bi['result'] or 'RUNNING') == 'FAILURE'
+                  and matches_filter(params, filters)]
+    if stage_nums:
+        tasks = [lambda n=n: get_failed_stages(server, job_name, n, debug=debug)
+                 for n in stage_nums]
+        results = fetcher.run(tasks, debug=debug)
+        parent_stages = {n: stages if stages else []
+                         for n, (stages, err) in zip(stage_nums, results)}
+    else:
+        parent_stages = {}
 
-            if debug:
-                print(f"  Build #{build_num}: status={build_info['result']}, params={list(parameters.keys())}")
+    filtered_builds = []
 
-            # Check if build matches filters
-            if matches_filter(parameters, filters):
-                failed_stages = []
-                status = build_info['result'] or 'RUNNING'
+    # --- Phase 3: assemble the parent build rows
+    for build_info, parameters in entries:
+        if debug:
+            debug_log(f"  Build #{build_info['number']}: status={build_info['result']}, "
+                      f"params={list(parameters.keys())}")
 
-                if status == 'FAILURE':
-                    failed_stages = get_failed_stages(server, job_name, build_num, debug=debug)
-
-                # Check if build matches the failed-stage filter
-                if matches_failed_stage_filter(failed_stages, failed_stages_filter):
-                    filtered_builds.append({
-                        'job': job_name,
-                        'job_display': job_display,
-                        'parent_job': None,
-                        'parent_number': None,
-                        'parent_timestamp': build_info['timestamp'],
-                        'number': build_num,
-                        'status': status,
-                        'building': build_info['building'],
-                        'timestamp': build_info['timestamp'],
-                        'duration': build_info['duration'],
-                        'url': build_info['url'],
-                        'parameters': parameters,
-                        'failed_stages': failed_stages
-                    })
-
-            # Fetch child builds (jobs triggered by this build) even when the
-            # parent itself was filtered out - children are independent rows
-            if include_children:
-                for child_job, child_num in get_triggered_builds(server, job_name, build_num, debug=debug):
-                    try:
-                        child_info = server.get_build_info(child_job, child_num)
-                        child_params = get_build_parameters(child_info)
-
-                        if not matches_filter(child_params, filters):
-                            continue
-
-                        child_status = child_info['result'] or 'RUNNING'
-                        child_failed_stages = []
-                        if child_status == 'FAILURE':
-                            child_failed_stages = get_failed_stages(server, child_job, child_num, debug=debug)
-
-                        if not matches_failed_stage_filter(child_failed_stages, failed_stages_filter):
-                            continue
-
-                        filtered_builds.append({
-                            'job': child_job,
-                            'job_display': child_job.rstrip('/').split('/')[-1],
-                            'parent_job': job_name,
-                            'parent_number': build_num,
-                            'parent_timestamp': build_info['timestamp'],
-                            'number': child_num,
-                            'status': child_status,
-                            'building': child_info['building'],
-                            'timestamp': child_info['timestamp'],
-                            'duration': child_info['duration'],
-                            'url': child_info['url'],
-                            'parameters': child_params,
-                            'failed_stages': child_failed_stages
-                        })
-
-                    except Exception as e:
-                        if debug:
-                            print(f"  Error fetching child build {child_job} #{child_num}: {e}")
-                        continue
-
-        except Exception as e:
-            if not quiet_mode:
-                print(f"Error fetching build #{build_num}: {e}")
-            if debug:
-                import traceback
-                traceback.print_exc()
+        if not matches_filter(parameters, filters):
             continue
+
+        status = build_info['result'] or 'RUNNING'
+        failed_stages = parent_stages.get(build_info['number'], []) if status == 'FAILURE' else []
+
+        if not matches_failed_stage_filter(failed_stages, failed_stages_filter):
+            continue
+
+        filtered_builds.append({
+            'job': job_name,
+            'job_display': job_display,
+            'parent_job': None,
+            'parent_number': None,
+            'parent_timestamp': build_info['timestamp'],
+            'number': build_info['number'],
+            'status': status,
+            'building': build_info['building'],
+            'timestamp': build_info['timestamp'],
+            'duration': build_info['duration'],
+            'url': build_info['url'],
+            'parameters': parameters,
+            'failed_stages': failed_stages
+        })
+
+    # --- Phase 4: child builds (jobs triggered by each build), even when the
+    # parent itself was filtered out - children are independent rows
+    if include_children and entries:
+        # 4a: discover triggered builds (one console fetch per parent, in parallel)
+        tasks = [lambda b=bi: get_triggered_builds(server, job_name, b['number'], debug=debug)
+                 for bi, _ in entries]
+        discovered = fetcher.run(tasks, debug=debug)
+
+        # (child_job, child_num) -> parent build info (first parent wins)
+        child_refs = {}
+        for (parent_info, _), (children, err) in zip(entries, discovered):
+            if err is not None:
+                if debug:
+                    debug_log(f"  Child discovery error for #{parent_info['number']}: {err}")
+                continue
+            for child_key in children or []:
+                child_refs.setdefault(child_key, parent_info)
+
+        if child_refs:
+            # 4b: fetch child build details in parallel
+            keys = list(child_refs.keys())
+            tasks = [lambda k=k: server.get_build_info(k[0], k[1]) for k in keys]
+            results = fetcher.run(tasks, debug=debug)
+            child_infos = {}
+            for key, (info, err) in zip(keys, results):
+                if err is not None:
+                    if debug:
+                        debug_log(f"  Error fetching child build {key[0]} #{key[1]}: {err}")
+                    continue
+                child_infos[key] = info
+
+            # 4c: failed stages for FAILURE children passing the parameter filters
+            stage_keys = [key for key, info in child_infos.items()
+                          if (info['result'] or 'RUNNING') == 'FAILURE'
+                          and matches_filter(get_build_parameters(info), filters)]
+            if stage_keys:
+                tasks = [lambda k=k: get_failed_stages(server, k[0], k[1], debug=debug)
+                         for k in stage_keys]
+                results = fetcher.run(tasks, debug=debug)
+                child_stages = {k: stages if stages else []
+                                for k, (stages, err) in zip(stage_keys, results)}
+            else:
+                child_stages = {}
+
+            # 4d: assemble the child rows
+            for (child_job, child_num), parent_info in child_refs.items():
+                child_info = child_infos.get((child_job, child_num))
+                if child_info is None:
+                    continue
+
+                child_params = get_build_parameters(child_info)
+                if not matches_filter(child_params, filters):
+                    continue
+
+                child_status = child_info['result'] or 'RUNNING'
+                child_failed = child_stages.get((child_job, child_num), []) \
+                    if child_status == 'FAILURE' else []
+
+                if not matches_failed_stage_filter(child_failed, failed_stages_filter):
+                    continue
+
+                filtered_builds.append({
+                    'job': child_job,
+                    'job_display': child_job.rstrip('/').split('/')[-1],
+                    'parent_job': job_name,
+                    'parent_number': parent_info['number'],
+                    'parent_timestamp': parent_info['timestamp'],
+                    'number': child_num,
+                    'status': child_status,
+                    'building': child_info['building'],
+                    'timestamp': child_info['timestamp'],
+                    'duration': child_info['duration'],
+                    'url': child_info['url'],
+                    'parameters': child_params,
+                    'failed_stages': child_failed
+                })
 
     if not quiet_mode:
         if filter_summary:
@@ -416,7 +630,8 @@ def get_builds(server, job_name, limit=None, filter_params=None, failed_stages_f
 
 
 def get_all_builds(server, jobs, limit=None, filter_params=None, failed_stages_filter=None,
-                   include_children=False, debug=False, quiet_mode=False):
+                   include_children=False, fetcher=None, job_fetcher=None, debug=False,
+                   quiet_mode=False):
     """Fetch builds for multiple jobs and merge them into a single list
 
     Per-job failures (bad path, no permission, ...) are collected instead of
@@ -427,29 +642,41 @@ def get_all_builds(server, jobs, limit=None, filter_params=None, failed_stages_f
 
     Args:
         jobs: List of job paths to fetch
+        fetcher: ParallelFetcher for per-build requests within each job
+        job_fetcher: ParallelFetcher for fetching the watched jobs concurrently
+                    (separate from `fetcher` to avoid nested-pool deadlocks)
 
     Returns:
         Tuple of (builds, job_errors) where job_errors is a list of (job, error_message)
     """
+    if fetcher is None:
+        fetcher = ParallelFetcher(parallel=1)
+    if job_fetcher is None:
+        job_fetcher = ParallelFetcher(parallel=1)
+
     all_builds = []
     job_errors = []
 
     if not quiet_mode:
         print(f"\nFetching builds for {len(jobs)} job(s)...")
 
-    for job_name in jobs:
-        if not quiet_mode:
-            print(f"\n--- Job: {job_name} ---")
-        try:
-            builds = get_builds(server, job_name, limit=limit, filter_params=filter_params,
-                                failed_stages_filter=failed_stages_filter,
-                                include_children=include_children, debug=debug,
-                                quiet_mode=True)
+    tasks = [lambda j=j: get_builds(server, j, limit=limit, filter_params=filter_params,
+                                    failed_stages_filter=failed_stages_filter,
+                                    include_children=include_children, fetcher=fetcher,
+                                    debug=debug, quiet_mode=True)
+             for j in jobs]
+    results = job_fetcher.run(tasks, debug=debug)
+
+    for job_name, (builds, err) in zip(jobs, results):
+        if err is not None:
+            job_errors.append((job_name, f"{type(err).__name__}: {err}"))
             if not quiet_mode:
+                print(f"\n--- Job: {job_name} --- ERROR: {err}")
+        else:
+            if not quiet_mode:
+                print(f"\n--- Job: {job_name} ---")
                 print(f"Found {len(builds)} build(s) matching filters")
             all_builds.extend(builds)
-        except Exception as e:
-            job_errors.append((job_name, f"{type(e).__name__}: {e}"))
 
     # Sort newest-first, keeping child builds grouped directly below their
     # parent build (parents sorted by start time desc, children by start time asc)
@@ -705,7 +932,7 @@ def save_to_csv(builds, filename="jenkins_builds_status.csv", debug=False):
             traceback.print_exc()
 
 def show_intro(user_info, version, jobs, limit=None, filter_params=None, failed_stages_filter=None,
-               include_children=False):
+               include_children=False, parallel=None):
     """Show the watch mode introduction header"""
     print(f"{Colors.BOLD}JENKINS BUILD MONITOR - WATCH MODE{Colors.RESET}")
     print(f"Jenkins: {version}")
@@ -726,6 +953,9 @@ def show_intro(user_info, version, jobs, limit=None, filter_params=None, failed_
 
     if include_children:
         print(f"Child Jobs: Included (builds triggered by the watched jobs)")
+
+    if parallel is not None:
+        print(f"Parallel: {parallel} concurrent request(s)")
 
     # Filter info
     filters = parse_filter_params(filter_params)
@@ -764,6 +994,9 @@ def show_iteration_header(iteration, refresh_status):
               help='Also fetch builds triggered by each build of the watched jobs (child jobs, one '
                    'level deep), e.g. install-cluster jobs triggered by a matrix run. Child builds '
                    'are shown grouped under their parent and filters apply to them too.')
+@click.option('--parallel', '-p', default=4, type=int, show_default=True,
+              help='Number of concurrent Jenkins API requests (1 = sequential). Lower this if the '
+                   'server throttles or errors out under load.')
 @click.option('--watch', '-w', is_flag=True,
               help='Enable watch mode (continuous monitoring)')
 @click.option('--interval', '-i', default=30, type=int,
@@ -778,7 +1011,7 @@ def show_iteration_header(iteration, refresh_status):
               help='CSV output filename')
 @click.option('--debug', '-d', is_flag=True,
               help='Enable debug mode with verbose output (one-time mode only)')
-def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, include_children, watch, interval, no_verify_ssl, save, json_file, csv_file, debug):
+def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, include_children, parallel, watch, interval, no_verify_ssl, save, json_file, csv_file, debug):
     """
     Jenkins Build Monitor - Monitor one or more Jenkins jobs, optionally filtered by parameters
 
@@ -817,18 +1050,26 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, incl
             click.echo(f"{Colors.RED}Error: at least one --job is required{Colors.RESET}", err=True)
             sys.exit(1)
 
-        # Connect to Jenkins
-        server = jenkins.Jenkins(url, username=user, password=token)
-        server._session.verify = not no_verify_ssl
+        # Connect to Jenkins (thread-safe proxy: each worker thread gets its
+        # own connection, since python-jenkins' session is not thread-safe)
+        server = ThreadedJenkinsServer(url, username=user, password=token,
+                                       verify_ssl=not no_verify_ssl)
 
         # Verify connection
         jenkins_user = server.get_whoami()
         version = server.get_version()
 
+        # Shared thread pools, created once and reused across watch refreshes:
+        # - fetcher: per-build requests within each job (stages, consoles, children)
+        # - job_fetcher: fetches the watched jobs concurrently
+        # (kept separate to avoid nested-pool deadlocks)
+        fetcher = ParallelFetcher(parallel)
+        job_fetcher = ParallelFetcher(parallel)
+
         if watch:
             # Watch mode
             show_intro(jenkins_user, version, job_list, build_limit, filter_params, failed_stage_filter,
-                       include_children)
+                       include_children, parallel=parallel)
 
             print(f"Refresh interval: {interval} seconds")
             if no_verify_ssl:
@@ -850,6 +1091,7 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, incl
                                                             filter_params=filter_params,
                                                             failed_stages_filter=failed_stage_filter,
                                                             include_children=include_children,
+                                                            fetcher=fetcher, job_fetcher=job_fetcher,
                                                             debug=False, quiet_mode=True)
                         if job_errors and not builds:
                             refresh_status.complete_error(
@@ -868,17 +1110,31 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, incl
                     if iteration > 1:
                         clear_screen()
                         show_intro(jenkins_user, version, job_list, build_limit, filter_params,
-                                   failed_stage_filter, include_children)
+                                   failed_stage_filter, include_children, parallel=parallel)
+                        # The clear screen erased the refresh status lines that
+                        # the iteration header overwrites below - print two
+                        # disposable lines so the intro itself is preserved
+                        show_refresh_status(refresh_status)
+                        print()
 
                     # Update header with final status
-                    # Move cursor up to overwrite the header line
-                    sys.stdout.write('\033[F' * 2)  # Move up 2 lines (header + separator)
+                    # Move cursor up 2 lines to overwrite the disposable
+                    # refresh-status lines (header + separator)
+                    sys.stdout.write('\033[F' * 2)
                     sys.stdout.flush()
                     show_iteration_header(iteration, refresh_status)
 
                     # Warn about jobs that could not be fetched (others still monitored)
                     for job_name, err in job_errors:
                         print(f"{Colors.YELLOW}{Icons.WARNING} Job {job_name}: {err} - skipped{Colors.RESET}")
+
+                    # Note watched jobs whose builds (and children) all got
+                    # filtered out, so silent absences are easier to explain
+                    empty_jobs = [j for j in job_list
+                                  if not any(b.get('job') == j or b.get('parent_job') == j
+                                             for b in builds)]
+                    for job_name in empty_jobs:
+                        print(f"{Colors.CYAN}{Icons.WARNING} Job {job_name}: no builds matched the current filters{Colors.RESET}")
 
                     # Display results
                     display_filtered_builds(builds, last_builds=last_builds, watch_mode=True)
@@ -908,6 +1164,8 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, incl
             if include_children:
                 print(f"Child Jobs: Included (builds triggered by the watched jobs)")
 
+            print(f"Parallel: {parallel} concurrent request(s)")
+
             if build_limit:
                 print(f"Configuration: Checking last {build_limit} builds per job (use --limit=0 for all builds)")
             else:
@@ -932,6 +1190,7 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, incl
                                                 filter_params=filter_params,
                                                 failed_stages_filter=failed_stage_filter,
                                                 include_children=include_children,
+                                                fetcher=fetcher, job_fetcher=job_fetcher,
                                                 debug=debug, quiet_mode=False)
 
             # Warn about jobs that could not be fetched
