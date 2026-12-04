@@ -21,8 +21,10 @@ import sys
 import csv
 import click
 import threading
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from pathlib import Path
 
 # Disable SSL warnings when SSL verification is disabled
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -1028,11 +1030,18 @@ def show_refresh_status(refresh_status):
     print(f"{Colors.CYAN}{refresh_status.get_status_display()}{Colors.RESET}")
 
 
-def display_filtered_builds(builds, last_builds=None, watch_mode=False):
-    """Display the filtered builds in a readable format"""
+def display_filtered_builds(builds, last_builds=None, watch_mode=False, param_columns=None):
+    """Display the filtered builds in a readable format
+
+    `param_columns` is an ordered list of job parameter names that each get a
+    dedicated table column (header = parameter name). Empty by default: only
+    the fixed identity/result columns are shown.
+    """
     if not builds:
         print("\nNo builds found matching the specified filters.")
         return
+
+    param_columns = [str(col).strip() for col in (param_columns or []) if str(col).strip()]
 
     # Detect new builds in watch mode (keyed on job + build number, since
     # build numbers are only unique within a job)
@@ -1042,16 +1051,18 @@ def display_filtered_builds(builds, last_builds=None, watch_mode=False):
         last_keys = {(b.get('job'), b['number']) for b in last_builds}
         new_build_keys = current_keys - last_keys
 
-    # Header
+    # Header: fixed columns + one 20-char column per configured parameter
     if watch_mode:
-        header = f"\n{'NEW':<4} {'#':<8} {'Job':<20} {'Parent':<20} {'Status':<12} {'Test Env':<20} {'Cluster Type':<20} {'Failed Stage':<30} {'Started':<20} {'Duration':<12} {'URL'}"
-        separator = "-" * 220
+        fixed_head = f"{'NEW':<4} {'#':<8} {'Job':<20} {'Parent':<20} {'Status':<12}"
     else:
-        header = f"\n{'#':<8} {'Job':<20} {'Parent':<20} {'Status':<12} {'Test Env':<20} {'Cluster Type':<20} {'Failed Stage':<30} {'Started':<20} {'Duration':<12} {'URL'}"
-        separator = "-" * 220
+        fixed_head = f"{'#':<8} {'Job':<20} {'Parent':<20} {'Status':<12}"
+    param_head = ' '.join(f"{col:<20}" for col in param_columns)
+    tail_head = f"{'Failed Stage':<30} {'Started':<20} {'Duration':<12} {'URL'}"
+    header = "\n" + fixed_head + (f" {param_head}" if param_head else '') + f" {tail_head}"
+    table_width = len(header) - 1  # without the leading newline
 
     print(header)
-    print(separator)
+    print("-" * table_width)
 
     for build in builds:
         build_num = build['number']
@@ -1062,8 +1073,6 @@ def display_filtered_builds(builds, last_builds=None, watch_mode=False):
         url = build['url']
 
         params = build['parameters']
-        test_env = params.get('TEST_ENVIRONMENT', 'N/A')
-        cluster_type = params.get('CLUSTER_TYPE', 'N/A')
 
         job_display = str(build.get('job_display') or '-')
         failed_stages = build.get('failed_stages', [])
@@ -1081,19 +1090,25 @@ def display_filtered_builds(builds, last_builds=None, watch_mode=False):
             job_display = job_display[:15] + "..."
         if len(parent_str) > 18:
             parent_str = parent_str[:15] + "..."
-        if len(str(test_env)) > 18:
-            test_env = str(test_env)[:15] + "..."
-        if len(str(cluster_type)) > 18:
-            cluster_type = str(cluster_type)[:15] + "..."
         if len(failed_stage_str) > 28:
             failed_stage_str = failed_stage_str[:25] + "..."
+
+        # Extra columns: one per configured parameter, 18-char truncation
+        param_values = []
+        for col in param_columns:
+            value = str(params.get(col, 'N/A'))
+            if len(value) > 18:
+                value = value[:15] + "..."
+            param_values.append(f"{value:<20}")
 
         # Format the line
         if watch_mode:
             new_indicator = f"{Colors.CYAN}NEW{Colors.RESET}" if (build.get('job'), build_num) in new_build_keys else "   "
-            line = f"{new_indicator:<4} {build_num:<8} {job_display:<20} {parent_str:<20} {status:<12} {test_env:<20} {cluster_type:<20} {failed_stage_str:<30} {started:<20} {duration:<12} {url}"
+            prefix = f"{new_indicator:<4} {build_num:<8} {job_display:<20} {parent_str:<20} {status:<12}"
         else:
-            line = f"{build_num:<8} {job_display:<20} {parent_str:<20} {status:<12} {test_env:<20} {cluster_type:<20} {failed_stage_str:<30} {started:<20} {duration:<12} {url}"
+            prefix = f"{build_num:<8} {job_display:<20} {parent_str:<20} {status:<12}"
+        tail = f"{failed_stage_str:<30} {started:<20} {duration:<12} {url}"
+        line = ' '.join([prefix] + param_values + [tail])
 
         # Color-code by status
         if status == 'FAILURE':
@@ -1110,7 +1125,7 @@ def display_filtered_builds(builds, last_builds=None, watch_mode=False):
             print(line)
 
     # Summary
-    sep_len = 220
+    sep_len = table_width
     print("\n" + "=" * sep_len)
 
     status_counts = {}
@@ -1155,9 +1170,9 @@ def display_filtered_builds(builds, last_builds=None, watch_mode=False):
         # Show failed builds details
         failed_builds = [b for b in builds if b['status'] == 'FAILURE']
         if failed_builds:
-            print("\n" + "=" * 220)
+            print("\n" + "=" * table_width)
             print(f"{Colors.RED}{Colors.BOLD}FAILED BUILDS DETAILS:{Colors.RESET}")
-            print("-" * 220)
+            print("-" * table_width)
             for build in failed_builds:
                 params = build['parameters']
                 failed_stages = build.get('failed_stages', [])
@@ -1171,8 +1186,8 @@ def display_filtered_builds(builds, last_builds=None, watch_mode=False):
                     print(f"  {Colors.RED}Failed Stage(s): {', '.join(failed_stages)}{Colors.RESET}")
                 else:
                     print(f"  Failed Stage(s): Unable to determine")
-                print(f"  Test Environment: {params.get('TEST_ENVIRONMENT', 'N/A')}")
-                print(f"  Cluster Type: {params.get('CLUSTER_TYPE', 'N/A')}")
+                for col in param_columns:
+                    print(f"  {col}: {params.get(col, 'N/A')}")
                 print(f"  Started: {datetime.fromtimestamp(build['timestamp'] / 1000).strftime('%Y-%m-%d %H:%M:%S')}")
                 print(f"  Duration: {build['duration'] / 1000:.2f}s" if build['duration'] else "  Duration: N/A")
 
@@ -1192,8 +1207,13 @@ def save_to_json(builds, filename="jenkins_builds_status.json", debug=False):
             traceback.print_exc()
 
 
-def save_to_csv(builds, filename="jenkins_builds_status.csv", debug=False):
-    """Save the filtered builds to a CSV file"""
+def save_to_csv(builds, filename="jenkins_builds_status.csv", param_columns=None, debug=False):
+    """Save the filtered builds to a CSV file
+
+    Each configured parameter column becomes a dedicated CSV field named
+    after the parameter; all other build parameters follow as extra fields.
+    """
+    param_columns = [str(col).strip() for col in (param_columns or []) if str(col).strip()]
     try:
         with open(filename, 'w', newline='') as f:
             if not builds:
@@ -1204,9 +1224,10 @@ def save_to_csv(builds, filename="jenkins_builds_status.csv", debug=False):
                 param_keys.update(build['parameters'].keys())
 
             fieldnames = ['job', 'parent_job', 'parent_number', 'number', 'status', 'building', 'timestamp', 'started_datetime',
-                         'duration_seconds', 'url', 'test_environment', 'cluster_type', 'failed_stages']
+                         'duration_seconds', 'url'] + param_columns + ['failed_stages']
 
-            other_params = sorted(param_keys - {'TEST_ENVIRONMENT', 'CLUSTER_TYPE', 'MY_JOB_PARAMETER'})
+            # Extra fields for parameters that are not already dedicated columns
+            other_params = sorted(param_keys - set(param_columns) - {'MY_JOB_PARAMETER'})
             fieldnames.extend(other_params)
 
             if debug:
@@ -1230,10 +1251,10 @@ def save_to_csv(builds, filename="jenkins_builds_status.csv", debug=False):
                     'started_datetime': datetime.fromtimestamp(build['timestamp'] / 1000).strftime('%Y-%m-%d %H:%M:%S'),
                     'duration_seconds': build['duration'] / 1000 if build['duration'] else 0,
                     'url': build['url'],
-                    'test_environment': params.get('TEST_ENVIRONMENT', ''),
-                    'cluster_type': params.get('CLUSTER_TYPE', ''),
                     'failed_stages': ', '.join(failed_stages) if failed_stages else '',
                 }
+                for col in param_columns:
+                    row[col] = params.get(col, '')
                 for key in other_params:
                     row[key] = params.get(key, '')
 
@@ -1249,11 +1270,15 @@ def save_to_csv(builds, filename="jenkins_builds_status.csv", debug=False):
             traceback.print_exc()
 
 def show_intro(user_info, version, jobs, limit=None, filter_params=None, failed_stages_filter=None,
-               status_filter=None, include_children=False, parallel=None, all_running=False):
+               status_filter=None, include_children=False, parallel=None, all_running=False,
+               preset_name=None, preset_path=None):
     """Show the watch mode introduction header"""
     print(f"{Colors.BOLD}JENKINS BUILD MONITOR - WATCH MODE{Colors.RESET}")
     print(f"Jenkins: {version}")
     print(f"User: {user_info['fullName']}")
+
+    if preset_name:
+        print(f"Preset: {preset_name} ({preset_path})")
 
     if all_running:
         print("Scope: All currently running builds on the server")
@@ -1292,6 +1317,190 @@ def show_iteration_header(iteration, refresh_status):
     print("=" * 160)
 
 
+# ---------------------------------------------------------------------------
+# Presets: store the whole job configuration in a TOML file and select it
+# by name (--preset <name>, name = filename without the .toml extension).
+# A preset is the exclusive source of configuration: when --preset is used,
+# only credentials/runtime flags may appear on the command line.
+# ---------------------------------------------------------------------------
+
+class PresetError(Exception):
+    """Raised when a preset file cannot be found, parsed or validated."""
+
+
+# Keys allowed in preset files, grouped by expected type (used for
+# validation and for the error message listing valid keys)
+PRESET_LIST_KEYS = ('jobs', 'filters', 'failed_stages', 'status', 'param_columns')
+PRESET_STR_KEYS = ('json_file', 'csv_file')
+PRESET_INT_KEYS = ('limit', 'parallel', 'interval')  # limit >= 0, others >= 1
+PRESET_BOOL_KEYS = ('include_children', 'verify_ssl')
+PRESET_ALLOWED_KEYS = PRESET_LIST_KEYS + PRESET_STR_KEYS + PRESET_INT_KEYS + PRESET_BOOL_KEYS
+
+# Keys rejected on purpose, with the reason shown in the error message
+PRESET_REJECTED_KEYS = {
+    'user': 'credentials must stay in env vars / CLI, not in files that might be committed',
+    'token': 'credentials must stay in env vars / CLI, not in files that might be committed',
+    'url': 'connection settings must stay in env vars / CLI',
+    'watch': 'runtime mode choice: the same preset works for both one-shot and watch (-w)',
+}
+
+# Configuration options that cannot be typed on the command line when a
+# preset is active (param name in main() -> CLI flag spelling for errors)
+PRESET_EXCLUSIVE_PARAMS = (
+    ('jobs', '--job'),
+    ('limit', '-l/--limit'),
+    ('filter_params', '-f/--filter'),
+    ('failed_stage_filter', '-s/--failed-stage'),
+    ('status_filter', '--status'),
+    ('include_children', '-c/--include-children'),
+    ('all_running', '--all-running'),
+    ('parallel', '-p/--parallel'),
+    ('interval', '-i/--interval'),
+    ('param_columns', '--param-column'),
+)
+
+
+def preset_search_dirs():
+    """Directories searched for preset files, in priority order (first hit wins)."""
+    dirs = []
+    env_dir = os.environ.get('JENKINS_MONITOR_PRESETS_DIR')
+    if env_dir:
+        dirs.append(Path(env_dir))
+    dirs.append(Path.cwd() / 'presets')
+    dirs.append(Path.home() / '.config' / 'jenkins_monitor' / 'presets')
+    return dirs
+
+
+def find_preset_file(name):
+    """Return the path of the preset file for `name`, or None if not found."""
+    # The name selects a file, so refuse anything that could escape the
+    # search directories (path traversal)
+    if not name or any(sep in name for sep in ('/', '\\')) or name in ('.', '..'):
+        raise PresetError(f"invalid preset name '{name}'")
+    for directory in preset_search_dirs():
+        candidate = directory / f"{name}.toml"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def load_preset(path):
+    """Load and validate a preset file. Returns the parsed dict.
+
+    Raises PresetError with a user-facing message on any problem:
+    malformed TOML, unknown keys (typo protection), rejected keys
+    (credentials/watch), wrong value types, or a missing job list.
+    """
+    try:
+        with open(path, 'rb') as f:
+            data = tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        raise PresetError(f"malformed TOML in {path}: {e}")
+    except UnicodeDecodeError as e:
+        # tomllib decodes as UTF-8 before parsing; a non-UTF-8 file fails here
+        raise PresetError(f"preset file {path} is not valid UTF-8: {e}")
+    except OSError as e:
+        raise PresetError(f"cannot read preset file {path}: {e}")
+
+    for key in data:
+        if key in PRESET_REJECTED_KEYS:
+            raise PresetError(f"preset key '{key}' is not allowed: {PRESET_REJECTED_KEYS[key]}")
+        if key not in PRESET_ALLOWED_KEYS:
+            raise PresetError(f"unknown preset key '{key}'. Valid keys: "
+                              f"{', '.join(sorted(PRESET_ALLOWED_KEYS))}")
+
+    for key in PRESET_LIST_KEYS:
+        if key in data and (not isinstance(data[key], list)
+                            or not all(isinstance(item, str) and item.strip() for item in data[key])):
+            raise PresetError(f"preset key '{key}' must be a list of non-empty strings")
+
+    # Parameter filters must be parseable KEY=value entries: a typo like
+    # "ENV:prod" would be silently dropped by parse_filter_params() and the
+    # filter would end up matching every build
+    for entry in data.get('filters', []):
+        key, sep, _value = entry.partition('=')
+        if not sep or not key.strip():
+            raise PresetError(f"preset key 'filters': invalid entry '{entry}' in {path} "
+                              f"(expected KEY=value)")
+
+    for key in PRESET_STR_KEYS:
+        if key in data and not (isinstance(data[key], str) and data[key].strip()):
+            raise PresetError(f"preset key '{key}' must be a non-empty string")
+
+    for key in PRESET_INT_KEYS:
+        if key in data:
+            value = data[key]
+            # bool is a subclass of int in Python: reject True/False explicitly
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise PresetError(f"preset key '{key}' must be an integer")
+            minimum = 0 if key == 'limit' else 1
+            if value < minimum:
+                raise PresetError(f"preset key '{key}' must be >= {minimum}")
+
+    for key in PRESET_BOOL_KEYS:
+        if key in data and not isinstance(data[key], bool):
+            raise PresetError(f"preset key '{key}' must be true or false")
+
+    # With --job not combinable with --preset, the preset is the only
+    # possible source of the job list
+    if not data.get('jobs'):
+        raise PresetError("preset must define a non-empty 'jobs' list "
+                          "(e.g. jobs = [\"team/pipelineA\"])")
+
+    return data
+
+
+def collect_presets():
+    """Find all preset files across the search dirs (first hit wins per name).
+
+    Returns a list of (name, path) tuples sorted by name.
+    """
+    presets = []
+    seen = set()
+    for directory in preset_search_dirs():
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob('*.toml')):
+            name = path.stem
+            if name in seen:
+                continue
+            seen.add(name)
+            presets.append((name, path))
+    return sorted(presets)
+
+
+def print_preset_list():
+    """List available presets with their source path and the keys they set."""
+    presets = collect_presets()
+    if not presets:
+        click.echo("No presets found.")
+        click.echo("Search directories (first hit wins):")
+        for directory in preset_search_dirs():
+            click.echo(f"  {directory}")
+        click.echo("Create a preset as a TOML file inside one of these directories "
+                    "(see presets/example.toml in the repository).")
+        return
+    click.echo("Available presets:")
+    for name, path in presets:
+        click.echo(f"  {name}  ({path})")
+        try:
+            data = load_preset(path)
+            click.echo(f"    keys: {', '.join(sorted(data))}")
+        except PresetError as e:
+            click.echo(f"    {Colors.YELLOW}warning: {e}{Colors.RESET}")
+
+
+def _list_presets_callback(ctx, param, value):
+    """Eager callback for --list-presets: print the preset list and exit.
+
+    Runs during argument parsing (like --help), before the required
+    --user/--token options are validated, so it works without credentials.
+    """
+    if not value or ctx.resilient_parsing:
+        return value
+    print_preset_list()
+    ctx.exit(0)
+
 
 @click.command()
 @click.option('--url', default='https://jenkins.example.com',
@@ -1315,6 +1524,10 @@ def show_iteration_header(iteration, refresh_status):
               help='Show only builds with this status (e.g. --status RUNNING). One of: SUCCESS, '
                    'FAILURE, UNSTABLE, ABORTED, RUNNING, UNKNOWN. Can be used multiple times or '
                    'comma-separated (OR logic).')
+@click.option('--param-column', 'param_columns', multiple=True,
+              help='Show an extra table column (and CSV field) for this job parameter, named '
+                   'after the parameter (e.g. --param-column ENV_TYPE). Can be used multiple '
+                   'times; no extra columns by default.')
 @click.option('--include-children', '-c', is_flag=True,
               help='Also fetch builds triggered by each build of the watched jobs (child jobs, one '
                    'level deep), e.g. install-cluster jobs triggered by a matrix run. Child builds '
@@ -1341,7 +1554,15 @@ def show_iteration_header(iteration, refresh_status):
               help='CSV output filename')
 @click.option('--debug', '-d', is_flag=True,
               help='Enable debug mode with verbose output (one-time mode only)')
-def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, status_filter, include_children, all_running, parallel, watch, interval, no_verify_ssl, save, json_file, csv_file, debug):
+@click.option('--preset', 'preset_name',
+              help='Load the whole job configuration from a preset file (TOML). '
+                   'The preset is the exclusive source of configuration: only --user, --token, '
+                   '--url, --json-file, --csv-file, --no-verify-ssl, --debug, -w/--watch and '
+                   '--save/--no-save may be combined with it. See --list-presets.')
+@click.option('--list-presets', is_flag=True, is_eager=True, expose_value=False,
+              callback=_list_presets_callback,
+              help='List available presets and exit')
+def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, status_filter, include_children, all_running, parallel, watch, interval, no_verify_ssl, save, json_file, csv_file, debug, preset_name, param_columns):
     """
     Jenkins Build Monitor - Monitor one or more Jenkins jobs, optionally filtered by parameters
 
@@ -1371,9 +1592,67 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
       python jenkins_monitor.py --job team/pipelineA --status RUNNING --watch
 
     #### Everything currently running on the server ####
-      python jenkins_monitor.py --all-running -f CLUSTER_TYPE=selfmanaged --watch
+      python jenkins_monitor.py --all-running -f ENV_TYPE=selfmanaged --watch
+
+    #### Use a preset (whole configuration stored in a TOML file) ####
+      python jenkins_monitor.py --preset install-cluster-failures --watch
     """
     try:
+        # --- Preset mode: load the whole configuration from a TOML file ---
+        preset_path = None
+        if preset_name is not None:
+            ctx = click.get_current_context()
+
+            # A preset is the exclusive source of job configuration: any
+            # configuration flag typed on the command line is an error.
+            # Ambient values from env vars (e.g. JENKINS_JOB) do not count
+            # as "typed" and are simply overridden by the preset.
+            rejected_flags = sorted(
+                flag for param, flag in PRESET_EXCLUSIVE_PARAMS
+                if ctx.get_parameter_source(param) is click.ParameterSource.COMMANDLINE
+            )
+            if rejected_flags:
+                click.echo(f"{Colors.RED}Error: --preset cannot be combined with: "
+                           f"{', '.join(rejected_flags)}. When using a preset, only --user, "
+                           f"--token, --url, --json-file, --csv-file, --no-verify-ssl, "
+                           f"--debug, -w/--watch and --save/--no-save are allowed; everything "
+                           f"else comes from the preset file.{Colors.RESET}", err=True)
+                sys.exit(1)
+
+            if jobs and ctx.get_parameter_source('jobs') is click.ParameterSource.ENVIRONMENT:
+                print(f"{Colors.YELLOW}NOTE: JENKINS_JOB environment variable ignored, "
+                      f"the preset provides the job list{Colors.RESET}")
+
+            preset_path = find_preset_file(preset_name)
+            if preset_path is None:
+                available = ', '.join(name for name, _ in collect_presets()) or 'none found'
+                search_dirs = '\n  '.join(str(d) for d in preset_search_dirs())
+                click.echo(f"{Colors.RED}Error: preset '{preset_name}' not found. "
+                           f"Available presets: {available}\nSearched in:\n  {search_dirs}"
+                           f"{Colors.RESET}", err=True)
+                sys.exit(1)
+            preset = load_preset(preset_path)  # PresetError is caught below
+
+            # Apply the preset. For the flags that are also preset keys,
+            # an explicitly given CLI flag wins over the preset value.
+            jobs = tuple(preset['jobs'])
+            limit = preset.get('limit', limit)
+            include_children = preset.get('include_children', include_children)
+            parallel = preset.get('parallel', parallel)
+            interval = preset.get('interval', interval)
+            filter_params = tuple(preset.get('filters', ()))
+            failed_stage_filter = tuple(preset.get('failed_stages', ()))
+            status_filter = tuple(preset.get('status', ()))
+            param_columns = tuple(preset.get('param_columns', ()))
+            if ctx.get_parameter_source('no_verify_ssl') is click.ParameterSource.COMMANDLINE:
+                no_verify_ssl = True  # CLI forces verification off, regardless of the preset
+            else:
+                no_verify_ssl = not preset.get('verify_ssl', True)
+            if ctx.get_parameter_source('json_file') is not click.ParameterSource.COMMANDLINE:
+                json_file = preset.get('json_file', json_file)
+            if ctx.get_parameter_source('csv_file') is not click.ParameterSource.COMMANDLINE:
+                csv_file = preset.get('csv_file', csv_file)
+
         # Convert limit
         build_limit = limit if limit > 0 else None
 
@@ -1414,7 +1693,8 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
                     status_list.append(part)
         invalid = sorted(set(status_list) - valid_statuses)
         if invalid:
-            click.echo(f"{Colors.RED}Error: invalid --status value(s): {', '.join(invalid)}. "
+            source = "preset 'status'" if preset_name else '--status'
+            click.echo(f"{Colors.RED}Error: invalid {source} value(s): {', '.join(invalid)}. "
                        f"Valid values: {', '.join(sorted(valid_statuses))}{Colors.RESET}", err=True)
             sys.exit(1)
 
@@ -1439,6 +1719,11 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
                            err=True)
                 sys.exit(1)
 
+        # Warn before the first Jenkins request is made (not after login),
+        # so the user knows verification is off before any TLS connection
+        if no_verify_ssl:
+            print(f"{Colors.YELLOW}WARNING: SSL verification disabled{Colors.RESET}")
+
         # Connect to Jenkins (thread-safe proxy: each worker thread gets its
         # own connection, since python-jenkins' session is not thread-safe)
         server = ThreadedJenkinsServer(url, username=user, password=token,
@@ -1458,11 +1743,10 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
         if watch:
             # Watch mode
             show_intro(jenkins_user, version, job_list, build_limit, filter_params, failed_stage_filter,
-                       status_list, include_children, parallel=parallel, all_running=all_running)
+                       status_list, include_children, parallel=parallel, all_running=all_running,
+                       preset_name=preset_name, preset_path=preset_path)
 
             print(f"Refresh interval: {interval} seconds")
-            if no_verify_ssl:
-                print(f"{Colors.YELLOW}WARNING: SSL verification disabled{Colors.RESET}")
             print(f"\n{Colors.CYAN}Press Ctrl+C to exit{Colors.RESET}\n")
 
             last_builds = None
@@ -1507,7 +1791,8 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
                         clear_screen()
                         show_intro(jenkins_user, version, job_list, build_limit, filter_params,
                                    failed_stage_filter, status_list, include_children, parallel=parallel,
-                                   all_running=all_running)
+                                   all_running=all_running, preset_name=preset_name,
+                                   preset_path=preset_path)
                         # The clear screen erased the refresh status lines that
                         # the iteration header overwrites below - print two
                         # disposable lines so the intro itself is preserved
@@ -1534,7 +1819,8 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
                         print(f"{Colors.CYAN}{Icons.WARNING} Job {job_name}: no builds matched the current filters{Colors.RESET}")
 
                     # Display results
-                    display_filtered_builds(builds, last_builds=last_builds, watch_mode=True)
+                    display_filtered_builds(builds, last_builds=last_builds, watch_mode=True,
+                                            param_columns=param_columns)
 
                     last_builds = builds
 
@@ -1565,6 +1851,9 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
 
             print(f"Parallel: {parallel} concurrent request(s)")
 
+            if preset_name:
+                print(f"Preset: {preset_name} ({preset_path})")
+
             if all_running:
                 print(f"Configuration: Reporting all currently running builds")
             elif build_limit:
@@ -1577,9 +1866,6 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
                 print(f"Filters: {filter_summary}")
             else:
                 print(f"Filters: None (showing all builds)")
-
-            if no_verify_ssl:
-                print(f"{Colors.YELLOW}WARNING: SSL verification disabled{Colors.RESET}")
 
             if debug:
                 print(f"{Colors.CYAN}DEBUG MODE ENABLED{Colors.RESET}")
@@ -1605,13 +1891,16 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
                 print(f"{Colors.YELLOW}{Icons.WARNING} Job {job_name}: {err} - skipped{Colors.RESET}")
 
             # Display results
-            display_filtered_builds(builds, watch_mode=False)
+            display_filtered_builds(builds, watch_mode=False, param_columns=param_columns)
 
             # Save to files
             if save and builds:
                 save_to_json(builds, json_file, debug=debug)
-                save_to_csv(builds, csv_file, debug=debug)
+                save_to_csv(builds, csv_file, param_columns=param_columns, debug=debug)
 
+    except PresetError as e:
+        click.echo(f"{Colors.RED}Error loading preset: {e}{Colors.RESET}", err=True)
+        sys.exit(1)
     except jenkins.JenkinsException as e:
         click.echo(f"{Colors.RED}Failed to connect to Jenkins: {e}{Colors.RESET}", err=True)
         click.echo("\nTips:")

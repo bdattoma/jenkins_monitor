@@ -1,0 +1,55 @@
+# Example preset for jenkins-monitor.
+#
+# Copy this file into one of the preset search directories and rename it:
+#   - $JENKINS_MONITOR_PRESETS_DIR (if set)
+#   - ./presets/                (current working directory)
+#   - ~/.config/jenkins_monitor/presets/
+# The preset name is the filename without the .toml extension, e.g.
+#   uv run jenkins_monitor.py --preset example --watch
+#
+# A preset is the exclusive source of job configuration: when --preset is
+# used, only --user, --token, --url, --json-file, --csv-file, --no-verify-ssl,
+# --debug, -w/--watch and --save/--no-save may appear on the command line.
+# Credentials (user/token/url) and the watch flag deliberately cannot be
+# stored in a preset.
+
+# Jenkins jobs to watch (paths as passed to --job). Required, non-empty.
+jobs = ["team/pipelineA", "team/pipelineB"]
+
+# Number of builds to check per job (0 = all builds). Default: 10.
+limit = 20
+
+# Also fetch builds triggered by each build of the watched jobs
+# (child jobs, one level deep). Default: false.
+include_children = true
+
+# Number of concurrent Jenkins API requests (1 = sequential). Default: 4.
+parallel = 8
+
+# Watch mode refresh interval in seconds. Default: 30.
+interval = 30
+
+# Verify the Jenkins server TLS certificate. Default: true.
+# (verify_ssl = false has the same effect as passing --no-verify-ssl.)
+verify_ssl = true
+
+# Parameter filters (-f): a build must match ALL of them (AND logic).
+filters = ["ENV_TYPE=virtualmachines"]
+
+# Failed-stage filters (-s): show only builds that failed at one of these
+# stages (case-insensitive substring match, OR logic).
+failed_stages = ["Provision VM", "Deploy Applications"]
+
+# Status filters (--status): show only builds with one of these statuses.
+# Valid values: SUCCESS, FAILURE, UNSTABLE, ABORTED, RUNNING, UNKNOWN.
+status = ["FAILURE"]
+
+# Extra table columns (and CSV fields), one per job parameter, named after
+# the parameter (same as --param-column on the CLI). No extra columns by default.
+param_columns = ["CLOUD_PROVIDER", "ENV_TYPE"]
+
+# Output file names (one-time mode with --save). Defaults:
+# jenkins_builds_status.json / jenkins_builds_status.csv.
+# A --json-file/--csv-file flag given on the command line wins over these.
+json_file = "report.json"
+csv_file = "report.csv"
