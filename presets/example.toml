@@ -44,6 +44,10 @@ failed_stages = ["Provision VM", "Deploy Applications"]
 # Valid values: SUCCESS, FAILURE, UNSTABLE, ABORTED, RUNNING, UNKNOWN.
 status = ["FAILURE"]
 
+# Extra table columns (and CSV fields), one per job parameter, named after
+# the parameter (same as --param-column on the CLI). No extra columns by default.
+param_columns = ["CLOUD_PROVIDER", "ENV_TYPE"]
+
 # Output file names (one-time mode with --save). Defaults:
 # jenkins_builds_status.json / jenkins_builds_status.csv.
 # A --json-file/--csv-file flag given on the command line wins over these.

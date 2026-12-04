@@ -53,7 +53,7 @@ A unified CLI tool to monitor Jenkins job builds. Supports both one-time reports
 - Includes **running/in-progress** builds, not just finished ones (stage-filtered views show only failed builds)
 
 📁 **Presets**:
-- Store the whole job configuration (jobs, filters, stage/status filters, limit, parallelism, ...) in a TOML file and select it by name: `--preset install-cluster-failures --watch`
+- Store the whole job configuration (jobs, filters, stage/status filters, parameter columns, limit, parallelism, ...) in a TOML file and select it by name: `--preset provisioning-failures --watch`
 - Same preset works for both one-time and watch mode; credentials never live in preset files
 
 🎨 **Color-coded output**:
@@ -63,12 +63,12 @@ A unified CLI tool to monitor Jenkins job builds. Supports both one-time reports
 - 🔵 BLUE = RUNNING (in progress)
 - 🟣 PURPLE = ABORTED
 
-📐 **Adaptive table layout**:
-- When stdout is a terminal, the build table fits the terminal width: columns are dropped by priority (URL first, then Duration, Env, Cluster Type, Stage, Parent, Started) and long values compacted (`12-03 21:37` timestamps, `first stage +N` failed-stage summaries) so every row stays on one line
-- Piped output (`grep`, files, CI logs) keeps the classic fixed-width layout unchanged
+📐 **Configurable parameter columns**:
+- The table's fixed columns (`#`, `Job`, `Parent`, `Status`, `Failed Stage`, `Started`, `Duration`, `URL`) are always present; each job parameter you opt in with `--param-column PARAM` (or `param_columns` in a preset) adds an extra column named after the parameter
+- No extra columns by default; missing values show `N/A`; CSV exports get one field per configured parameter
 
 📊 **Comprehensive reporting**:
-- Environment and region parameters
+- Configurable parameter columns (any Jenkins build parameter)
 - Failed pipeline stages (auto-detected)
 - Build duration and timestamps
 - Direct links to Jenkins builds
@@ -255,7 +255,7 @@ When the command line grows too long (many `--job`, `-f`, `-s`, tuning flags), s
 whole configuration in a **preset file** and select it by name:
 
 ```bash
-uv run jenkins_monitor.py --preset install-cluster-failures --watch
+uv run jenkins_monitor.py --preset provisioning-failures --watch
 ```
 
 The preset name is the TOML filename without its extension. Files are looked up in
@@ -281,9 +281,11 @@ parallel = 8
 interval = 30
 verify_ssl = false
 
-filters = ["CLUSTER_TYPE=selfmanaged"]        # -f parameter filters (AND logic)
-failed_stages = ["Install Cluster"]           # -s stage filters (OR logic)
+filters = ["ENV_TYPE=virtualmachine"]        # -f parameter filters (AND logic)
+failed_stages = ["Provision Env"]           # -s stage filters (OR logic)
 status = ["FAILURE"]                          # --status filters (OR logic)
+
+param_columns = ["TEST_ENVIRONMENT", "ENV_TYPE"]  # extra table/CSV columns
 
 json_file = "report.json"
 csv_file = "report.csv"
@@ -317,7 +319,7 @@ both one-shot and watch mode).
 python jenkins_monitor.py --all-running
 
 # Limited to your world, refreshed every 30 seconds
-python jenkins_monitor.py --all-running -f CLUSTER_TYPE=selfmanaged --watch
+python jenkins_monitor.py --all-running -f ENV_TYPE=selfmanaged --watch
 ```
 
 `--all-running` is a standalone mode that answers "what is running on this Jenkins
@@ -329,7 +331,7 @@ server right now?":
 - Each row's `Parent` column is taken from the build's own upstream cause when
   present (a rebuilt/replayed run keeps the original upstream cause, so rebuilds
   report the true originating parent); builds started by hand show `Parent: -`
-- Only `-f` parameter filters apply (e.g. `-f CLUSTER_TYPE=selfmanaged` to cut the
+- Only `-f` parameter filters apply (e.g. `-f ENV_TYPE=selfmanaged` to cut the
   server-wide noise down to your jobs); every row is `RUNNING` by construction
 - `--job`, `-c`, `-s`, `--status` and `-l` cannot be combined with it — the command
   exits with an error explaining why
@@ -356,6 +358,10 @@ Options:
   --status TEXT        Show only builds with this status (e.g., --status RUNNING)
                        One of: SUCCESS, FAILURE, UNSTABLE, ABORTED, RUNNING, UNKNOWN
                        Can be used multiple times or comma-separated (OR logic)
+  --param-column TEXT  Show an extra table column (and CSV field) for this job
+                       parameter, named after the parameter (e.g.
+                       --param-column ENV_TYPE). Can be used multiple times;
+                       no extra columns by default
   -c, --include-children
                        Also fetch builds triggered by each build of the watched
                        jobs (child jobs, one level deep). Filters apply to child
@@ -569,6 +575,8 @@ python jenkins_monitor.py \
 
 ### One-Time Mode
 
+Example run with two extra parameter columns (`--param-column DEPLOY_ENV --param-column REGION`):
+
 ```
 Connected to Jenkins 2.528.1
 Authenticated as: John Smith
@@ -580,7 +588,7 @@ Child Jobs: Included (builds triggered by the watched jobs)
 Filters: DEPLOY_ENV=production
 ====================================================================================================
 
-#        Job                 Parent               Status       Env                  Region               Failed Stage                   Started              Duration     URL
+#        Job                 Parent               Status       DEPLOY_ENV            REGION               Failed Stage                   Started              Duration     URL
 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 12141    my-test-job         -                    RUNNING      staging              us-east-1            -                              2026-04-22 15:30:33  N/A          https://jenkins.example.com/job/team/job/my-test-job/12141/
 12140    my-test-job         -                    SUCCESS      Cloud-A              us-east-1            -                              2026-04-22 15:29:58  2145.32s     https://jenkins.example.com/job/team/job/my-test-job/12140/
@@ -603,8 +611,8 @@ Build #12138
   Job: team/my-test-job
   URL: https://jenkins.example.com/job/team/job/my-test-job/12138/
   Failed Stage(s): Build, Test, Package
-  Env: staging
-  Region: us-east-1
+  DEPLOY_ENV: staging
+  REGION: us-east-1
   Started: 2026-04-22 15:02:09
   Duration: 399.86s
 
@@ -613,8 +621,8 @@ Build #42
   Parent Build: team/my-test-job #12138
   URL: https://jenkins.example.com/job/team/job/deploy-service/42/
   Failed Stage(s): Deploy Application
-  Env: staging
-  Region: us-east-1
+  DEPLOY_ENV: staging
+  REGION: us-east-1
   Started: 2026-04-22 15:05:00
   Duration: 288.12s
 
@@ -641,7 +649,7 @@ Press Ctrl+C to exit
 Last updated: 2026-04-22 14:30:45 | Iteration: 5
 ====================================================================================================================================================================================
 
-NEW  #        Job                 Parent               Status       Env                  Region               Failed Stage                   Started              Duration     URL
+NEW  #        Job                 Parent               Status       DEPLOY_ENV            REGION               Failed Stage                   Started              Duration     URL
 NEW  12141    my-test-job         -                    RUNNING      staging              us-east-1            -                              2026-04-22 15:30:33  N/A          https://jenkins.example.com/job/team/job/my-test-job/12141/
      12140    my-test-job         -                    SUCCESS      Cloud-A              us-east-1            -                              2026-04-22 15:29:58  2145.32s     https://jenkins.example.com/job/team/job/my-test-job/12140/
      12138    my-test-job         -                    FAILURE      staging              us-east-1            Build, Test...                2026-04-22 15:02:09  399.86s      https://jenkins.example.com/job/team/job/my-test-job/12138/
@@ -699,7 +707,7 @@ Refreshing in 30 seconds... (Press Ctrl+C to exit)
 ```
 
 ### CSV Format
-Includes columns: job, parent_job, parent_number, number, status, building, timestamp, started_datetime, duration_seconds, url, env, region, failed_stages, and all other job parameters.
+Includes columns: job, parent_job, parent_number, number, status, building, timestamp, started_datetime, duration_seconds, url, one column per configured parameter column (`--param-column`), failed_stages, and all other job parameters.
 
 ## Tips
 
@@ -781,7 +789,7 @@ Watch mode includes dynamic status indicators to provide real-time feedback:
 ```
 Last updated: 2026-04-22 14:30:45 | Iteration: 5 | ✓ Last refresh successful
 ============================================================================================
-NEW  #        Status       Env                  Region
+NEW  #        Status       DEPLOY_ENV            REGION
      12135    RUNNING      staging              kubernetes-aws
 
 ⠋ Next refresh in 25 seconds... (Press Ctrl+C to exit)

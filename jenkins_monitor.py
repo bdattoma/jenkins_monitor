@@ -1030,11 +1030,18 @@ def show_refresh_status(refresh_status):
     print(f"{Colors.CYAN}{refresh_status.get_status_display()}{Colors.RESET}")
 
 
-def display_filtered_builds(builds, last_builds=None, watch_mode=False):
-    """Display the filtered builds in a readable format"""
+def display_filtered_builds(builds, last_builds=None, watch_mode=False, param_columns=None):
+    """Display the filtered builds in a readable format
+
+    `param_columns` is an ordered list of job parameter names that each get a
+    dedicated table column (header = parameter name). Empty by default: only
+    the fixed identity/result columns are shown.
+    """
     if not builds:
         print("\nNo builds found matching the specified filters.")
         return
+
+    param_columns = [str(col).strip() for col in (param_columns or []) if str(col).strip()]
 
     # Detect new builds in watch mode (keyed on job + build number, since
     # build numbers are only unique within a job)
@@ -1044,16 +1051,18 @@ def display_filtered_builds(builds, last_builds=None, watch_mode=False):
         last_keys = {(b.get('job'), b['number']) for b in last_builds}
         new_build_keys = current_keys - last_keys
 
-    # Header
+    # Header: fixed columns + one 20-char column per configured parameter
     if watch_mode:
-        header = f"\n{'NEW':<4} {'#':<8} {'Job':<20} {'Parent':<20} {'Status':<12} {'Test Env':<20} {'Cluster Type':<20} {'Failed Stage':<30} {'Started':<20} {'Duration':<12} {'URL'}"
-        separator = "-" * 220
+        fixed_head = f"{'NEW':<4} {'#':<8} {'Job':<20} {'Parent':<20} {'Status':<12}"
     else:
-        header = f"\n{'#':<8} {'Job':<20} {'Parent':<20} {'Status':<12} {'Test Env':<20} {'Cluster Type':<20} {'Failed Stage':<30} {'Started':<20} {'Duration':<12} {'URL'}"
-        separator = "-" * 220
+        fixed_head = f"{'#':<8} {'Job':<20} {'Parent':<20} {'Status':<12}"
+    param_head = ' '.join(f"{col:<20}" for col in param_columns)
+    tail_head = f"{'Failed Stage':<30} {'Started':<20} {'Duration':<12} {'URL'}"
+    header = "\n" + fixed_head + (f" {param_head}" if param_head else '') + f" {tail_head}"
+    table_width = len(header) - 1  # without the leading newline
 
     print(header)
-    print(separator)
+    print("-" * table_width)
 
     for build in builds:
         build_num = build['number']
@@ -1064,8 +1073,6 @@ def display_filtered_builds(builds, last_builds=None, watch_mode=False):
         url = build['url']
 
         params = build['parameters']
-        test_env = params.get('TEST_ENVIRONMENT', 'N/A')
-        cluster_type = params.get('CLUSTER_TYPE', 'N/A')
 
         job_display = str(build.get('job_display') or '-')
         failed_stages = build.get('failed_stages', [])
@@ -1083,19 +1090,25 @@ def display_filtered_builds(builds, last_builds=None, watch_mode=False):
             job_display = job_display[:15] + "..."
         if len(parent_str) > 18:
             parent_str = parent_str[:15] + "..."
-        if len(str(test_env)) > 18:
-            test_env = str(test_env)[:15] + "..."
-        if len(str(cluster_type)) > 18:
-            cluster_type = str(cluster_type)[:15] + "..."
         if len(failed_stage_str) > 28:
             failed_stage_str = failed_stage_str[:25] + "..."
+
+        # Extra columns: one per configured parameter, 18-char truncation
+        param_values = []
+        for col in param_columns:
+            value = str(params.get(col, 'N/A'))
+            if len(value) > 18:
+                value = value[:15] + "..."
+            param_values.append(f"{value:<20}")
 
         # Format the line
         if watch_mode:
             new_indicator = f"{Colors.CYAN}NEW{Colors.RESET}" if (build.get('job'), build_num) in new_build_keys else "   "
-            line = f"{new_indicator:<4} {build_num:<8} {job_display:<20} {parent_str:<20} {status:<12} {test_env:<20} {cluster_type:<20} {failed_stage_str:<30} {started:<20} {duration:<12} {url}"
+            prefix = f"{new_indicator:<4} {build_num:<8} {job_display:<20} {parent_str:<20} {status:<12}"
         else:
-            line = f"{build_num:<8} {job_display:<20} {parent_str:<20} {status:<12} {test_env:<20} {cluster_type:<20} {failed_stage_str:<30} {started:<20} {duration:<12} {url}"
+            prefix = f"{build_num:<8} {job_display:<20} {parent_str:<20} {status:<12}"
+        tail = f"{failed_stage_str:<30} {started:<20} {duration:<12} {url}"
+        line = ' '.join([prefix] + param_values + [tail])
 
         # Color-code by status
         if status == 'FAILURE':
@@ -1112,7 +1125,7 @@ def display_filtered_builds(builds, last_builds=None, watch_mode=False):
             print(line)
 
     # Summary
-    sep_len = 220
+    sep_len = table_width
     print("\n" + "=" * sep_len)
 
     status_counts = {}
@@ -1157,9 +1170,9 @@ def display_filtered_builds(builds, last_builds=None, watch_mode=False):
         # Show failed builds details
         failed_builds = [b for b in builds if b['status'] == 'FAILURE']
         if failed_builds:
-            print("\n" + "=" * 220)
+            print("\n" + "=" * table_width)
             print(f"{Colors.RED}{Colors.BOLD}FAILED BUILDS DETAILS:{Colors.RESET}")
-            print("-" * 220)
+            print("-" * table_width)
             for build in failed_builds:
                 params = build['parameters']
                 failed_stages = build.get('failed_stages', [])
@@ -1173,8 +1186,8 @@ def display_filtered_builds(builds, last_builds=None, watch_mode=False):
                     print(f"  {Colors.RED}Failed Stage(s): {', '.join(failed_stages)}{Colors.RESET}")
                 else:
                     print(f"  Failed Stage(s): Unable to determine")
-                print(f"  Test Environment: {params.get('TEST_ENVIRONMENT', 'N/A')}")
-                print(f"  Cluster Type: {params.get('CLUSTER_TYPE', 'N/A')}")
+                for col in param_columns:
+                    print(f"  {col}: {params.get(col, 'N/A')}")
                 print(f"  Started: {datetime.fromtimestamp(build['timestamp'] / 1000).strftime('%Y-%m-%d %H:%M:%S')}")
                 print(f"  Duration: {build['duration'] / 1000:.2f}s" if build['duration'] else "  Duration: N/A")
 
@@ -1194,8 +1207,13 @@ def save_to_json(builds, filename="jenkins_builds_status.json", debug=False):
             traceback.print_exc()
 
 
-def save_to_csv(builds, filename="jenkins_builds_status.csv", debug=False):
-    """Save the filtered builds to a CSV file"""
+def save_to_csv(builds, filename="jenkins_builds_status.csv", param_columns=None, debug=False):
+    """Save the filtered builds to a CSV file
+
+    Each configured parameter column becomes a dedicated CSV field named
+    after the parameter; all other build parameters follow as extra fields.
+    """
+    param_columns = [str(col).strip() for col in (param_columns or []) if str(col).strip()]
     try:
         with open(filename, 'w', newline='') as f:
             if not builds:
@@ -1206,9 +1224,10 @@ def save_to_csv(builds, filename="jenkins_builds_status.csv", debug=False):
                 param_keys.update(build['parameters'].keys())
 
             fieldnames = ['job', 'parent_job', 'parent_number', 'number', 'status', 'building', 'timestamp', 'started_datetime',
-                         'duration_seconds', 'url', 'test_environment', 'cluster_type', 'failed_stages']
+                         'duration_seconds', 'url'] + param_columns + ['failed_stages']
 
-            other_params = sorted(param_keys - {'TEST_ENVIRONMENT', 'CLUSTER_TYPE', 'MY_JOB_PARAMETER'})
+            # Extra fields for parameters that are not already dedicated columns
+            other_params = sorted(param_keys - set(param_columns) - {'MY_JOB_PARAMETER'})
             fieldnames.extend(other_params)
 
             if debug:
@@ -1232,10 +1251,10 @@ def save_to_csv(builds, filename="jenkins_builds_status.csv", debug=False):
                     'started_datetime': datetime.fromtimestamp(build['timestamp'] / 1000).strftime('%Y-%m-%d %H:%M:%S'),
                     'duration_seconds': build['duration'] / 1000 if build['duration'] else 0,
                     'url': build['url'],
-                    'test_environment': params.get('TEST_ENVIRONMENT', ''),
-                    'cluster_type': params.get('CLUSTER_TYPE', ''),
                     'failed_stages': ', '.join(failed_stages) if failed_stages else '',
                 }
+                for col in param_columns:
+                    row[col] = params.get(col, '')
                 for key in other_params:
                     row[key] = params.get(key, '')
 
@@ -1311,7 +1330,7 @@ class PresetError(Exception):
 
 # Keys allowed in preset files, grouped by expected type (used for
 # validation and for the error message listing valid keys)
-PRESET_LIST_KEYS = ('jobs', 'filters', 'failed_stages', 'status')
+PRESET_LIST_KEYS = ('jobs', 'filters', 'failed_stages', 'status', 'param_columns')
 PRESET_STR_KEYS = ('json_file', 'csv_file')
 PRESET_INT_KEYS = ('limit', 'parallel', 'interval')  # limit >= 0, others >= 1
 PRESET_BOOL_KEYS = ('include_children', 'verify_ssl')
@@ -1337,6 +1356,7 @@ PRESET_EXCLUSIVE_PARAMS = (
     ('all_running', '--all-running'),
     ('parallel', '-p/--parallel'),
     ('interval', '-i/--interval'),
+    ('param_columns', '--param-column'),
 )
 
 
@@ -1504,6 +1524,10 @@ def _list_presets_callback(ctx, param, value):
               help='Show only builds with this status (e.g. --status RUNNING). One of: SUCCESS, '
                    'FAILURE, UNSTABLE, ABORTED, RUNNING, UNKNOWN. Can be used multiple times or '
                    'comma-separated (OR logic).')
+@click.option('--param-column', 'param_columns', multiple=True,
+              help='Show an extra table column (and CSV field) for this job parameter, named '
+                   'after the parameter (e.g. --param-column ENV_TYPE). Can be used multiple '
+                   'times; no extra columns by default.')
 @click.option('--include-children', '-c', is_flag=True,
               help='Also fetch builds triggered by each build of the watched jobs (child jobs, one '
                    'level deep), e.g. install-cluster jobs triggered by a matrix run. Child builds '
@@ -1538,7 +1562,7 @@ def _list_presets_callback(ctx, param, value):
 @click.option('--list-presets', is_flag=True, is_eager=True, expose_value=False,
               callback=_list_presets_callback,
               help='List available presets and exit')
-def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, status_filter, include_children, all_running, parallel, watch, interval, no_verify_ssl, save, json_file, csv_file, debug, preset_name):
+def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, status_filter, include_children, all_running, parallel, watch, interval, no_verify_ssl, save, json_file, csv_file, debug, preset_name, param_columns):
     """
     Jenkins Build Monitor - Monitor one or more Jenkins jobs, optionally filtered by parameters
 
@@ -1568,7 +1592,7 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
       python jenkins_monitor.py --job team/pipelineA --status RUNNING --watch
 
     #### Everything currently running on the server ####
-      python jenkins_monitor.py --all-running -f CLUSTER_TYPE=selfmanaged --watch
+      python jenkins_monitor.py --all-running -f ENV_TYPE=selfmanaged --watch
 
     #### Use a preset (whole configuration stored in a TOML file) ####
       python jenkins_monitor.py --preset install-cluster-failures --watch
@@ -1619,6 +1643,7 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
             filter_params = tuple(preset.get('filters', ()))
             failed_stage_filter = tuple(preset.get('failed_stages', ()))
             status_filter = tuple(preset.get('status', ()))
+            param_columns = tuple(preset.get('param_columns', ()))
             if ctx.get_parameter_source('no_verify_ssl') is click.ParameterSource.COMMANDLINE:
                 no_verify_ssl = True  # CLI forces verification off, regardless of the preset
             else:
@@ -1794,7 +1819,8 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
                         print(f"{Colors.CYAN}{Icons.WARNING} Job {job_name}: no builds matched the current filters{Colors.RESET}")
 
                     # Display results
-                    display_filtered_builds(builds, last_builds=last_builds, watch_mode=True)
+                    display_filtered_builds(builds, last_builds=last_builds, watch_mode=True,
+                                            param_columns=param_columns)
 
                     last_builds = builds
 
@@ -1865,12 +1891,12 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
                 print(f"{Colors.YELLOW}{Icons.WARNING} Job {job_name}: {err} - skipped{Colors.RESET}")
 
             # Display results
-            display_filtered_builds(builds, watch_mode=False)
+            display_filtered_builds(builds, watch_mode=False, param_columns=param_columns)
 
             # Save to files
             if save and builds:
                 save_to_json(builds, json_file, debug=debug)
-                save_to_csv(builds, csv_file, debug=debug)
+                save_to_csv(builds, csv_file, param_columns=param_columns, debug=debug)
 
     except PresetError as e:
         click.echo(f"{Colors.RED}Error loading preset: {e}{Colors.RESET}", err=True)
