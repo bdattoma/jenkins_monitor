@@ -10,6 +10,7 @@ A unified CLI tool to monitor Jenkins job builds. Supports both one-time reports
 - [Presets](#presets)
 - [All Running Builds](#all-running-builds---all-running)
 - [Command-Line Options](#command-line-options)
+- [Performance Tuning](#performance-tuning)
 - [Usage Examples](#usage-examples)
 - [Output Examples](#output-examples)
 - [File Outputs](#file-outputs-one-time-mode)
@@ -81,7 +82,6 @@ A unified CLI tool to monitor Jenkins job builds. Supports both one-time reports
 
 ## 📚 Documentation
 
-- **[Usage Examples](docs/USAGE_EXAMPLES.md)** - Practical scenarios and common use cases
 - **[Changelog](CHANGELOG.md)** - Version history and migration guide
 
 ## Installation
@@ -439,6 +439,24 @@ the pipeline has already set a preliminary result mid-run. Note that `-s` stage
 filters only match finished `FAILURE` builds, so combining `-s` with
 `--status RUNNING` yields no results.
 
+## Performance Tuning
+
+```bash
+# Default: 4 concurrent Jenkins API requests (jobs, build details,
+# failed stages, child discovery all fetched in parallel)
+python jenkins_monitor.py --job myjobs/matrix-run -c --watch
+
+# More aggressive (busy Jenkins servers may throttle - watch for errors)
+python jenkins_monitor.py --job myjobs/matrix-run -c --watch --parallel 8
+
+# Fully sequential (gentlest, like the old behavior)
+python jenkins_monitor.py --job myjobs/matrix-run -c --watch --parallel 1
+```
+
+Build details are fetched in a **single batched API call per job** (one request instead of
+one per build), and everything else runs on a shared thread pool whose connections persist
+across watch refreshes.
+
 ## Usage Examples
 
 ### Basic One-Time Report
@@ -699,7 +717,6 @@ Includes columns: job, parent_job, parent_number, number, status, building, time
 - **Child jobs**: Add `--include-children` to also see builds triggered by the watched jobs (e.g. deploy runs triggered by a parent job), grouped under their parent
 - **Performance**: Build details are fetched in one batched API call per job and remaining requests (stages, consoles, children) run in parallel (`--parallel`, default 4 concurrent requests); lower it if Jenkins throttles or errors out
 - **Debug mode**: Use `--debug` to see detailed diagnostic output including build parameters, API responses, and error traces
-- **More examples**: See **[USAGE_EXAMPLES.md](docs/USAGE_EXAMPLES.md)** for practical scenarios
 
 ## Troubleshooting
 
@@ -782,7 +799,6 @@ The tool automatically retries on the next refresh interval.
 
 ## 📖 Additional Documentation
 
-- **[USAGE_EXAMPLES.md](docs/USAGE_EXAMPLES.md)** - Practical usage scenarios and examples
 - **[CHANGELOG.md](CHANGELOG.md)** - Version history and migration guide
 - **README.md** - This file (overview and quick start)
 
