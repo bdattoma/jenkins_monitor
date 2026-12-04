@@ -2,8 +2,7 @@
 
 Practical scenarios and recipes for everyday monitoring work. This is a cookbook,
 not a reference: for option documentation, filters, watch mode, presets, tips and
-troubleshooting see the [README](../README.md); for watch mode details see the
-[Watch Mode Guide](WATCH_MODE_GUIDE.md).
+troubleshooting see the [README](../README.md).
 
 > Commands that grow long (several jobs, filters, stage lists) are good candidates
 > for a [preset](../README.md#presets): store the configuration once in a TOML file

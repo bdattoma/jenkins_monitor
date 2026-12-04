@@ -82,7 +82,6 @@ A unified CLI tool to monitor Jenkins job builds. Supports both one-time reports
 ## 📚 Documentation
 
 - **[Usage Examples](docs/USAGE_EXAMPLES.md)** - Practical scenarios and common use cases
-- **[Watch Mode Guide](docs/WATCH_MODE_GUIDE.md)** - Visual indicators and watch mode details
 - **[Changelog](CHANGELOG.md)** - Version history and migration guide
 
 ## Installation
@@ -781,12 +780,9 @@ Last updated: 2026-04-22 14:31:45 | Iteration: 6 | ✗ Refresh failed: Connectio
 
 The tool automatically retries on the next refresh interval.
 
-**See [WATCH_MODE_GUIDE.md](docs/WATCH_MODE_GUIDE.md) for detailed documentation on visual indicators.**
-
 ## 📖 Additional Documentation
 
 - **[USAGE_EXAMPLES.md](docs/USAGE_EXAMPLES.md)** - Practical usage scenarios and examples
-- **[WATCH_MODE_GUIDE.md](docs/WATCH_MODE_GUIDE.md)** - Visual feedback and watch mode details
 - **[CHANGELOG.md](CHANGELOG.md)** - Version history and migration guide
 - **README.md** - This file (overview and quick start)
 
