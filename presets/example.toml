@@ -31,7 +31,7 @@ interval = 30
 
 # Verify the Jenkins server TLS certificate. Default: true.
 # (verify_ssl = false has the same effect as passing --no-verify-ssl.)
-verify_ssl = false
+verify_ssl = true
 
 # Parameter filters (-f): a build must match ALL of them (AND logic).
 filters = ["ENV_TYPE=virtualmachines"]
