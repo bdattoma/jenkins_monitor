@@ -200,6 +200,60 @@ python jenkins_monitor.py --job team/my-job --watch \
 python jenkins_monitor.py --job team/my-job --watch -s "Deploy Application"
 ```
 
+## Presets
+
+Store a long configuration once in a TOML file and select it by name. The preset
+name is the filename without `.toml`; files are searched in
+`$JENKINS_MONITOR_PRESETS_DIR`, `./presets/` and `~/.config/jenkins_monitor/presets/`
+(first hit wins). See [`presets/example.toml`](../presets/example.toml) for a
+fully commented template.
+
+```bash
+# List available presets (no credentials needed)
+python jenkins_monitor.py --list-presets
+
+# Run a preset one-shot
+python jenkins_monitor.py --preset install-cluster-failures
+
+# Same preset in watch mode
+python jenkins_monitor.py --preset install-cluster-failures --watch
+```
+
+Example preset (`~/.config/jenkins_monitor/presets/install-cluster-failures.toml`):
+
+```toml
+jobs = ["devops/test_matrix_run", "devops/rhoai-test-flow"]
+limit = 20
+include_children = true
+parallel = 8
+interval = 30
+verify_ssl = false
+
+filters = ["CLUSTER_TYPE=selfmanaged"]
+failed_stages = ["Install Cluster", "Provision Cluster"]
+status = ["FAILURE"]
+
+json_file = "failed_install_jobs.json"
+csv_file = "failed_install_jobs.csv"
+```
+
+A preset is the **exclusive** source of configuration — with `--preset` only
+`--user`, `--token`, `--url`, `--json-file`, `--csv-file`, `--no-verify-ssl`,
+`--debug`, `-w/--watch` and `--save/--no-save` may appear on the command line:
+
+```bash
+# Override just the output files for this run
+python jenkins_monitor.py --preset install-cluster-failures \
+  --json-file today.json --csv-file today.csv
+
+# Force SSL verification off for this run
+python jenkins_monitor.py --preset install-cluster-failures --no-verify-ssl --watch
+```
+
+Credentials (`user`, `token`, `url`) and `watch` are deliberately rejected inside
+preset files: credentials stay in env vars, and the same preset must work for
+both one-shot and watch mode.
+
 ## Running vs Finished Builds
 
 The script shows **ALL** build states including:

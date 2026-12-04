@@ -32,6 +32,10 @@ A unified CLI tool to monitor Jenkins job builds. Supports both one-time reports
 - Multiple filters supported (AND logic within parameter filters, OR logic within stage filters)
 - Includes **running/in-progress** builds, not just finished ones (stage-filtered views show only failed builds)
 
+📁 **Presets**:
+- Store the whole job configuration (jobs, filters, stage/status filters, limit, parallelism, ...) in a TOML file and select it by name: `--preset install-cluster-failures --watch`
+- Same preset works for both one-time and watch mode; credentials never live in preset files
+
 🎨 **Color-coded output**:
 - 🔴 RED = FAILURE
 - 🟢 GREEN = SUCCESS  
@@ -251,6 +255,67 @@ server right now?":
 - `--job`, `-c`, `-s`, `--status` and `-l` cannot be combined with it — the command
   exits with an error explaining why
 
+## Presets
+
+When the command line grows too long (many `--job`, `-f`, `-s`, tuning flags), store the
+whole configuration in a **preset file** and select it by name:
+
+```bash
+uv run jenkins_monitor.py --preset install-cluster-failures --watch
+```
+
+The preset name is the TOML filename without its extension. Files are looked up in
+this order (first hit wins):
+
+1. `$JENKINS_MONITOR_PRESETS_DIR` (if set)
+2. `./presets/` (current working directory)
+3. `~/.config/jenkins_monitor/presets/`
+
+Use `--list-presets` to list available presets with their source path and the keys
+they set (works without Jenkins credentials).
+
+### Preset format
+
+One file per preset, TOML ([`presets/example.toml`](presets/example.toml) in this
+repository is a fully commented template):
+
+```toml
+jobs = ["team/pipelineA", "team/pipelineB"]   # required, non-empty
+limit = 20
+include_children = true
+parallel = 8
+interval = 30
+verify_ssl = false
+
+filters = ["CLUSTER_TYPE=selfmanaged"]        # -f parameter filters (AND logic)
+failed_stages = ["Install Cluster"]           # -s stage filters (OR logic)
+status = ["FAILURE"]                          # --status filters (OR logic)
+
+json_file = "report.json"
+csv_file = "report.csv"
+```
+
+Every key is optional except `jobs`. `verify_ssl = false` has the same effect as
+passing `--no-verify-ssl`.
+
+### Presets are the exclusive configuration source
+
+When `--preset` is used, only these flags may appear on the command line:
+
+- `--user`, `--token`, `--url` — credentials and connection (never presettable)
+- `--json-file`, `--csv-file` — an explicitly given flag wins over the preset value
+- `--no-verify-ssl` — forces verification off regardless of the preset's `verify_ssl`
+- `--debug`, `-w/--watch`, `--save/--no-save` — runtime mode and output behavior
+
+Any other flag (`--job`, `-f`, `-s`, `--status`, `-c`, `--all-running`, `-l`, `-p`,
+`-i`) combined with `--preset` exits with an error. Ambient `JENKINS_JOB` from the
+environment is ignored (with a note) when a preset provides the job list.
+
+Unknown or mistyped keys, wrong value types, and malformed TOML are hard errors
+naming the file and the offending key — as is storing `user`, `token`, `url` or
+`watch` in a preset (credentials belong in env vars; the same preset must work for
+both one-shot and watch mode).
+
 ## Command-Line Options
 
 ```
@@ -292,6 +357,11 @@ Options:
   --json-file TEXT     JSON output filename [default: jenkins_builds_status.json]
   --csv-file TEXT      CSV output filename [default: jenkins_builds_status.csv]
   -d, --debug          Enable debug mode with verbose output (one-time mode)
+  --preset TEXT        Load the whole job configuration from a preset file (TOML).
+                       Exclusive source of configuration: only --user, --token,
+                       --url, --json-file, --csv-file, --no-verify-ssl, --debug,
+                       -w/--watch and --save/--no-save may be combined with it
+  --list-presets       List available presets and exit
   --help               Show this message and exit
 ```
 

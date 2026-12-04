@@ -164,3 +164,24 @@ Next step when resuming: ask the user to run
 `uv run jenkins_monitor.py --user bdattoma --no-verify-ssl --job devops/rhoai-test-flow --limit 10 -d`
 (no filters, debug on) and check the `params=[...]` list in the debug output and
 the wfapi/console stage lines for its FAILURE builds.
+
+## Implementation notes (2026-12-04, as shipped on branch `feature/presets`)
+
+The design was simplified during review — **presets are an exclusive configuration
+source, there is no merge**:
+
+- With `--preset`, the only accepted CLI flags are `--user`, `--token`, `--url`,
+  `--json-file`, `--csv-file`, `--no-verify-ssl`, `--debug`, `-w/--watch` and
+  `--save/--no-save`. Anything else exits with "incompatible set of user options".
+  This also covers `--preset` + `--all-running` (rejected).
+- `--json-file`/`--csv-file`: explicitly given CLI flag wins over the preset value
+  (via `click.ParameterSource`); `--no-verify-ssl` forces verification off
+  regardless of the preset's `verify_ssl` (one-directional: no positive CLI form).
+- `status` was added as an allowed preset key (11 keys total).
+- `jobs` is required and non-empty in a preset (no other source exists).
+- Ambient `JENKINS_JOB` is ignored with a NOTE when a preset is active.
+- `--list-presets` is implemented as an eager option with a callback (like
+  `--help`) so it exits before the required `--user`/`--token` validation.
+- Union-merge semantics from section 4 were **not** implemented (obsolete).
+- Tests were deferred to the next refactor; manual smoke tests covered lookup
+  order, all validation errors, flag exclusivity, and banner rendering.

@@ -21,8 +21,10 @@ import sys
 import csv
 import click
 import threading
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from pathlib import Path
 
 # Disable SSL warnings when SSL verification is disabled
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -1249,11 +1251,15 @@ def save_to_csv(builds, filename="jenkins_builds_status.csv", debug=False):
             traceback.print_exc()
 
 def show_intro(user_info, version, jobs, limit=None, filter_params=None, failed_stages_filter=None,
-               status_filter=None, include_children=False, parallel=None, all_running=False):
+               status_filter=None, include_children=False, parallel=None, all_running=False,
+               preset_name=None, preset_path=None):
     """Show the watch mode introduction header"""
     print(f"{Colors.BOLD}JENKINS BUILD MONITOR - WATCH MODE{Colors.RESET}")
     print(f"Jenkins: {version}")
     print(f"User: {user_info['fullName']}")
+
+    if preset_name:
+        print(f"Preset: {preset_name} ({preset_path})")
 
     if all_running:
         print("Scope: All currently running builds on the server")
@@ -1291,6 +1297,177 @@ def show_iteration_header(iteration, refresh_status):
     print(f"{Colors.BOLD}JENKINS BUILD MONITOR{Colors.RESET} | Last updated: {current_time} | Iteration: {iteration} | {refresh_status.get_status_display()}")
     print("=" * 160)
 
+
+# ---------------------------------------------------------------------------
+# Presets: store the whole job configuration in a TOML file and select it
+# by name (--preset <name>, name = filename without the .toml extension).
+# A preset is the exclusive source of configuration: when --preset is used,
+# only credentials/runtime flags may appear on the command line.
+# ---------------------------------------------------------------------------
+
+class PresetError(Exception):
+    """Raised when a preset file cannot be found, parsed or validated."""
+
+
+# Keys allowed in preset files, grouped by expected type (used for
+# validation and for the error message listing valid keys)
+PRESET_LIST_KEYS = ('jobs', 'filters', 'failed_stages', 'status')
+PRESET_STR_KEYS = ('json_file', 'csv_file')
+PRESET_INT_KEYS = ('limit', 'parallel', 'interval')  # limit >= 0, others >= 1
+PRESET_BOOL_KEYS = ('include_children', 'verify_ssl')
+PRESET_ALLOWED_KEYS = PRESET_LIST_KEYS + PRESET_STR_KEYS + PRESET_INT_KEYS + PRESET_BOOL_KEYS
+
+# Keys rejected on purpose, with the reason shown in the error message
+PRESET_REJECTED_KEYS = {
+    'user': 'credentials must stay in env vars / CLI, not in files that might be committed',
+    'token': 'credentials must stay in env vars / CLI, not in files that might be committed',
+    'url': 'connection settings must stay in env vars / CLI',
+    'watch': 'runtime mode choice: the same preset works for both one-shot and watch (-w)',
+}
+
+# Configuration options that cannot be typed on the command line when a
+# preset is active (param name in main() -> CLI flag spelling for errors)
+PRESET_EXCLUSIVE_PARAMS = (
+    ('jobs', '--job'),
+    ('limit', '-l/--limit'),
+    ('filter_params', '-f/--filter'),
+    ('failed_stage_filter', '-s/--failed-stage'),
+    ('status_filter', '--status'),
+    ('include_children', '-c/--include-children'),
+    ('all_running', '--all-running'),
+    ('parallel', '-p/--parallel'),
+    ('interval', '-i/--interval'),
+)
+
+
+def preset_search_dirs():
+    """Directories searched for preset files, in priority order (first hit wins)."""
+    dirs = []
+    env_dir = os.environ.get('JENKINS_MONITOR_PRESETS_DIR')
+    if env_dir:
+        dirs.append(Path(env_dir))
+    dirs.append(Path.cwd() / 'presets')
+    dirs.append(Path.home() / '.config' / 'jenkins_monitor' / 'presets')
+    return dirs
+
+
+def find_preset_file(name):
+    """Return the path of the preset file for `name`, or None if not found."""
+    # The name selects a file, so refuse anything that could escape the
+    # search directories (path traversal)
+    if not name or any(sep in name for sep in ('/', '\\')) or name in ('.', '..'):
+        raise PresetError(f"invalid preset name '{name}'")
+    for directory in preset_search_dirs():
+        candidate = directory / f"{name}.toml"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def load_preset(path):
+    """Load and validate a preset file. Returns the parsed dict.
+
+    Raises PresetError with a user-facing message on any problem:
+    malformed TOML, unknown keys (typo protection), rejected keys
+    (credentials/watch), wrong value types, or a missing job list.
+    """
+    try:
+        with open(path, 'rb') as f:
+            data = tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        raise PresetError(f"malformed TOML in {path}: {e}")
+    except OSError as e:
+        raise PresetError(f"cannot read preset file {path}: {e}")
+
+    for key in data:
+        if key in PRESET_REJECTED_KEYS:
+            raise PresetError(f"preset key '{key}' is not allowed: {PRESET_REJECTED_KEYS[key]}")
+        if key not in PRESET_ALLOWED_KEYS:
+            raise PresetError(f"unknown preset key '{key}'. Valid keys: "
+                              f"{', '.join(sorted(PRESET_ALLOWED_KEYS))}")
+
+    for key in PRESET_LIST_KEYS:
+        if key in data and (not isinstance(data[key], list)
+                            or not all(isinstance(item, str) and item.strip() for item in data[key])):
+            raise PresetError(f"preset key '{key}' must be a list of non-empty strings")
+
+    for key in PRESET_STR_KEYS:
+        if key in data and not (isinstance(data[key], str) and data[key].strip()):
+            raise PresetError(f"preset key '{key}' must be a non-empty string")
+
+    for key in PRESET_INT_KEYS:
+        if key in data:
+            value = data[key]
+            # bool is a subclass of int in Python: reject True/False explicitly
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise PresetError(f"preset key '{key}' must be an integer")
+            minimum = 0 if key == 'limit' else 1
+            if value < minimum:
+                raise PresetError(f"preset key '{key}' must be >= {minimum}")
+
+    for key in PRESET_BOOL_KEYS:
+        if key in data and not isinstance(data[key], bool):
+            raise PresetError(f"preset key '{key}' must be true or false")
+
+    # With --job not combinable with --preset, the preset is the only
+    # possible source of the job list
+    if not data.get('jobs'):
+        raise PresetError("preset must define a non-empty 'jobs' list "
+                          "(e.g. jobs = [\"team/pipelineA\"])")
+
+    return data
+
+
+def collect_presets():
+    """Find all preset files across the search dirs (first hit wins per name).
+
+    Returns a list of (name, path) tuples sorted by name.
+    """
+    presets = []
+    seen = set()
+    for directory in preset_search_dirs():
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob('*.toml')):
+            name = path.stem
+            if name in seen:
+                continue
+            seen.add(name)
+            presets.append((name, path))
+    return sorted(presets)
+
+
+def print_preset_list():
+    """List available presets with their source path and the keys they set."""
+    presets = collect_presets()
+    if not presets:
+        click.echo("No presets found.")
+        click.echo("Search directories (first hit wins):")
+        for directory in preset_search_dirs():
+            click.echo(f"  {directory}")
+        click.echo("Create a preset as a TOML file inside one of these directories "
+                    "(see presets/example.toml in the repository).")
+        return
+    click.echo("Available presets:")
+    for name, path in presets:
+        click.echo(f"  {name}  ({path})")
+        try:
+            data = load_preset(path)
+            click.echo(f"    keys: {', '.join(sorted(data))}")
+        except PresetError as e:
+            click.echo(f"    {Colors.YELLOW}warning: {e}{Colors.RESET}")
+
+
+def _list_presets_callback(ctx, param, value):
+    """Eager callback for --list-presets: print the preset list and exit.
+
+    Runs during argument parsing (like --help), before the required
+    --user/--token options are validated, so it works without credentials.
+    """
+    if not value or ctx.resilient_parsing:
+        return value
+    print_preset_list()
+    ctx.exit(0)
 
 
 @click.command()
@@ -1341,7 +1518,15 @@ def show_iteration_header(iteration, refresh_status):
               help='CSV output filename')
 @click.option('--debug', '-d', is_flag=True,
               help='Enable debug mode with verbose output (one-time mode only)')
-def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, status_filter, include_children, all_running, parallel, watch, interval, no_verify_ssl, save, json_file, csv_file, debug):
+@click.option('--preset', 'preset_name',
+              help='Load the whole job configuration from a preset file (TOML). '
+                   'The preset is the exclusive source of configuration: only --user, --token, '
+                   '--url, --json-file, --csv-file, --no-verify-ssl, --debug, -w/--watch and '
+                   '--save/--no-save may be combined with it. See --list-presets.')
+@click.option('--list-presets', is_flag=True, is_eager=True, expose_value=False,
+              callback=_list_presets_callback,
+              help='List available presets and exit')
+def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, status_filter, include_children, all_running, parallel, watch, interval, no_verify_ssl, save, json_file, csv_file, debug, preset_name):
     """
     Jenkins Build Monitor - Monitor one or more Jenkins jobs, optionally filtered by parameters
 
@@ -1372,8 +1557,65 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
 
     #### Everything currently running on the server ####
       python jenkins_monitor.py --all-running -f CLUSTER_TYPE=selfmanaged --watch
+
+    #### Use a preset (whole configuration stored in a TOML file) ####
+      python jenkins_monitor.py --preset install-cluster-failures --watch
     """
     try:
+        # --- Preset mode: load the whole configuration from a TOML file ---
+        preset_path = None
+        if preset_name is not None:
+            ctx = click.get_current_context()
+
+            # A preset is the exclusive source of job configuration: any
+            # configuration flag typed on the command line is an error.
+            # Ambient values from env vars (e.g. JENKINS_JOB) do not count
+            # as "typed" and are simply overridden by the preset.
+            rejected_flags = sorted(
+                flag for param, flag in PRESET_EXCLUSIVE_PARAMS
+                if ctx.get_parameter_source(param) is click.ParameterSource.COMMANDLINE
+            )
+            if rejected_flags:
+                click.echo(f"{Colors.RED}Error: --preset cannot be combined with: "
+                           f"{', '.join(rejected_flags)}. When using a preset, only --user, "
+                           f"--token, --url, --json-file, --csv-file, --no-verify-ssl, "
+                           f"--debug, -w/--watch and --save/--no-save are allowed; everything "
+                           f"else comes from the preset file.{Colors.RESET}", err=True)
+                sys.exit(1)
+
+            if jobs and ctx.get_parameter_source('jobs') is click.ParameterSource.ENVIRONMENT:
+                print(f"{Colors.YELLOW}NOTE: JENKINS_JOB environment variable ignored, "
+                      f"the preset provides the job list{Colors.RESET}")
+
+            preset_path = find_preset_file(preset_name)
+            if preset_path is None:
+                available = ', '.join(name for name, _ in collect_presets()) or 'none found'
+                search_dirs = '\n  '.join(str(d) for d in preset_search_dirs())
+                click.echo(f"{Colors.RED}Error: preset '{preset_name}' not found. "
+                           f"Available presets: {available}\nSearched in:\n  {search_dirs}"
+                           f"{Colors.RESET}", err=True)
+                sys.exit(1)
+            preset = load_preset(preset_path)  # PresetError is caught below
+
+            # Apply the preset. For the flags that are also preset keys,
+            # an explicitly given CLI flag wins over the preset value.
+            jobs = tuple(preset['jobs'])
+            limit = preset.get('limit', limit)
+            include_children = preset.get('include_children', include_children)
+            parallel = preset.get('parallel', parallel)
+            interval = preset.get('interval', interval)
+            filter_params = tuple(preset.get('filters', ()))
+            failed_stage_filter = tuple(preset.get('failed_stages', ()))
+            status_filter = tuple(preset.get('status', ()))
+            if ctx.get_parameter_source('no_verify_ssl') is click.ParameterSource.COMMANDLINE:
+                no_verify_ssl = True  # CLI forces verification off, regardless of the preset
+            else:
+                no_verify_ssl = not preset.get('verify_ssl', True)
+            if ctx.get_parameter_source('json_file') is not click.ParameterSource.COMMANDLINE:
+                json_file = preset.get('json_file', json_file)
+            if ctx.get_parameter_source('csv_file') is not click.ParameterSource.COMMANDLINE:
+                csv_file = preset.get('csv_file', csv_file)
+
         # Convert limit
         build_limit = limit if limit > 0 else None
 
@@ -1414,7 +1656,8 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
                     status_list.append(part)
         invalid = sorted(set(status_list) - valid_statuses)
         if invalid:
-            click.echo(f"{Colors.RED}Error: invalid --status value(s): {', '.join(invalid)}. "
+            source = "preset 'status'" if preset_name else '--status'
+            click.echo(f"{Colors.RED}Error: invalid {source} value(s): {', '.join(invalid)}. "
                        f"Valid values: {', '.join(sorted(valid_statuses))}{Colors.RESET}", err=True)
             sys.exit(1)
 
@@ -1458,7 +1701,8 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
         if watch:
             # Watch mode
             show_intro(jenkins_user, version, job_list, build_limit, filter_params, failed_stage_filter,
-                       status_list, include_children, parallel=parallel, all_running=all_running)
+                       status_list, include_children, parallel=parallel, all_running=all_running,
+                       preset_name=preset_name, preset_path=preset_path)
 
             print(f"Refresh interval: {interval} seconds")
             if no_verify_ssl:
@@ -1507,7 +1751,8 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
                         clear_screen()
                         show_intro(jenkins_user, version, job_list, build_limit, filter_params,
                                    failed_stage_filter, status_list, include_children, parallel=parallel,
-                                   all_running=all_running)
+                                   all_running=all_running, preset_name=preset_name,
+                                   preset_path=preset_path)
                         # The clear screen erased the refresh status lines that
                         # the iteration header overwrites below - print two
                         # disposable lines so the intro itself is preserved
@@ -1565,6 +1810,9 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
 
             print(f"Parallel: {parallel} concurrent request(s)")
 
+            if preset_name:
+                print(f"Preset: {preset_name} ({preset_path})")
+
             if all_running:
                 print(f"Configuration: Reporting all currently running builds")
             elif build_limit:
@@ -1612,6 +1860,9 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
                 save_to_json(builds, json_file, debug=debug)
                 save_to_csv(builds, csv_file, debug=debug)
 
+    except PresetError as e:
+        click.echo(f"{Colors.RED}Error loading preset: {e}{Colors.RESET}", err=True)
+        sys.exit(1)
     except jenkins.JenkinsException as e:
         click.echo(f"{Colors.RED}Failed to connect to Jenkins: {e}{Colors.RESET}", err=True)
         click.echo("\nTips:")
