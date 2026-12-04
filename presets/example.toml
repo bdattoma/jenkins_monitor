@@ -34,11 +34,11 @@ interval = 30
 verify_ssl = false
 
 # Parameter filters (-f): a build must match ALL of them (AND logic).
-filters = ["CLUSTER_TYPE=selfmanaged"]
+filters = ["ENV_TYPE=virtualmachines"]
 
 # Failed-stage filters (-s): show only builds that failed at one of these
 # stages (case-insensitive substring match, OR logic).
-failed_stages = ["Install Cluster", "Provision Cluster"]
+failed_stages = ["Provision VM", "Deploy Applications"]
 
 # Status filters (--status): show only builds with one of these statuses.
 # Valid values: SUCCESS, FAILURE, UNSTABLE, ABORTED, RUNNING, UNKNOWN.

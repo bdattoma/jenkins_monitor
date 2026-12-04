@@ -1,4 +1,5 @@
 *.csv
+*.json
 *jenkins_builds_status.json
 # Byte-compiled / optimized / DLL files
 __pycache__/
