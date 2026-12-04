@@ -39,6 +39,10 @@ A unified CLI tool to monitor Jenkins job builds. Supports both one-time reports
 - 🔵 BLUE = RUNNING (in progress)
 - 🟣 PURPLE = ABORTED
 
+📐 **Adaptive table layout**:
+- When stdout is a terminal, the build table fits the terminal width: columns are dropped by priority (URL first, then Duration, Env, Cluster Type, Stage, Parent, Started) and long values compacted (`12-03 21:37` timestamps, `first stage +N` failed-stage summaries) so every row stays on one line
+- Piped output (`grep`, files, CI logs) keeps the classic fixed-width layout unchanged
+
 📊 **Comprehensive reporting**:
 - Environment and region parameters
 - Failed pipeline stages (auto-detected)

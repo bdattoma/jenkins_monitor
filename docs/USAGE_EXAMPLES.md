@@ -69,6 +69,22 @@ python jenkins_monitor.py --job team/my-job -f ENV=staging -s "Deploy Applicatio
 > builds have failed stages, successful/running builds are excluded when a
 > stage filter is active.
 
+### Filter by Status
+
+```bash
+# Only running builds
+python jenkins_monitor.py --job team/my-job --status RUNNING
+
+# Watch what's currently in flight
+python jenkins_monitor.py --job team/my-job --watch --status RUNNING
+
+# Multiple statuses (OR logic)
+python jenkins_monitor.py --job team/my-job --status RUNNING,UNSTABLE
+
+# Only failed builds
+python jenkins_monitor.py --job team/my-job --status FAILURE
+```
+
 ## Watch Mode Examples
 
 ### Watch All Builds
@@ -124,6 +140,46 @@ python jenkins_monitor.py --job team/parent-pipeline --include-children \
 Child builds appear as regular rows grouped under their parent, with a `Parent` column
 (e.g. `parent-pipeline #527`). Filters apply to children even when the parent itself is
 filtered out. See the README for details and limitations.
+
+## All Running Builds
+
+```bash
+# Everything currently running on the server, one row per build
+python jenkins_monitor.py --all-running
+
+# Limited to your jobs, refreshed every 30 seconds
+python jenkins_monitor.py --all-running -f CLUSTER_TYPE=selfmanaged --watch
+
+# One-time report exported to JSON/CSV
+python jenkins_monitor.py --all-running -f CLUSTER_TYPE=selfmanaged
+```
+
+`--all-running` answers "what is running on this Jenkins server right now?" without
+watching any specific job. Each row's `Parent` column comes from the build's own
+upstream cause (rebuilds/replays keep the original one, so they report the true
+originating parent); manually started builds show `Parent: -`.
+
+Only `-f` parameter filters apply in this mode. Combining it with `--job`, `-c`,
+`-s`, `--status` or `-l` exits with an error — every row is a currently running
+build, so history/child/status options have no meaning here.
+
+## Performance Tuning
+
+```bash
+# Default: 4 concurrent Jenkins API requests (jobs, build details,
+# failed stages, child discovery all fetched in parallel)
+python jenkins_monitor.py --job devops/test_matrix_run -c --watch
+
+# More aggressive (busy Jenkins servers may throttle - watch for errors)
+python jenkins_monitor.py --job devops/test_matrix_run -c --watch --parallel 8
+
+# Fully sequential (gentlest, like the old behavior)
+python jenkins_monitor.py --job devops/test_matrix_run -c --watch --parallel 1
+```
+
+Build details are fetched in a **single batched API call per job** (one request instead of
+one per build), and everything else runs on a shared thread pool whose connections persist
+across watch refreshes.
 
 ### Watch Filtered Builds
 
