@@ -1376,6 +1376,9 @@ def load_preset(path):
             data = tomllib.load(f)
     except tomllib.TOMLDecodeError as e:
         raise PresetError(f"malformed TOML in {path}: {e}")
+    except UnicodeDecodeError as e:
+        # tomllib decodes as UTF-8 before parsing; a non-UTF-8 file fails here
+        raise PresetError(f"preset file {path} is not valid UTF-8: {e}")
     except OSError as e:
         raise PresetError(f"cannot read preset file {path}: {e}")
 
@@ -1390,6 +1393,15 @@ def load_preset(path):
         if key in data and (not isinstance(data[key], list)
                             or not all(isinstance(item, str) and item.strip() for item in data[key])):
             raise PresetError(f"preset key '{key}' must be a list of non-empty strings")
+
+    # Parameter filters must be parseable KEY=value entries: a typo like
+    # "ENV:prod" would be silently dropped by parse_filter_params() and the
+    # filter would end up matching every build
+    for entry in data.get('filters', []):
+        key, sep, _value = entry.partition('=')
+        if not sep or not key.strip():
+            raise PresetError(f"preset key 'filters': invalid entry '{entry}' in {path} "
+                              f"(expected KEY=value)")
 
     for key in PRESET_STR_KEYS:
         if key in data and not (isinstance(data[key], str) and data[key].strip()):
@@ -1682,6 +1694,11 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
                            err=True)
                 sys.exit(1)
 
+        # Warn before the first Jenkins request is made (not after login),
+        # so the user knows verification is off before any TLS connection
+        if no_verify_ssl:
+            print(f"{Colors.YELLOW}WARNING: SSL verification disabled{Colors.RESET}")
+
         # Connect to Jenkins (thread-safe proxy: each worker thread gets its
         # own connection, since python-jenkins' session is not thread-safe)
         server = ThreadedJenkinsServer(url, username=user, password=token,
@@ -1705,8 +1722,6 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
                        preset_name=preset_name, preset_path=preset_path)
 
             print(f"Refresh interval: {interval} seconds")
-            if no_verify_ssl:
-                print(f"{Colors.YELLOW}WARNING: SSL verification disabled{Colors.RESET}")
             print(f"\n{Colors.CYAN}Press Ctrl+C to exit{Colors.RESET}\n")
 
             last_builds = None
@@ -1825,9 +1840,6 @@ def main(url, jobs, user, token, limit, filter_params, failed_stage_filter, stat
                 print(f"Filters: {filter_summary}")
             else:
                 print(f"Filters: None (showing all builds)")
-
-            if no_verify_ssl:
-                print(f"{Colors.YELLOW}WARNING: SSL verification disabled{Colors.RESET}")
 
             if debug:
                 print(f"{Colors.CYAN}DEBUG MODE ENABLED{Colors.RESET}")
