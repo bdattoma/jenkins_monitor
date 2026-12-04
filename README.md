@@ -2,6 +2,25 @@
 
 A unified CLI tool to monitor Jenkins job builds. Supports both one-time reports and continuous watch mode with optional parameter filtering and multi-job monitoring.
 
+## Table of Contents
+
+- [Features](#features)
+- [Installation](#installation)
+- [Quick Start](#quick-start)
+- [Presets](#presets)
+- [All Running Builds](#all-running-builds---all-running)
+- [Command-Line Options](#command-line-options)
+- [Usage Examples](#usage-examples)
+- [Output Examples](#output-examples)
+- [File Outputs](#file-outputs-one-time-mode)
+- [Tips](#tips)
+- [Troubleshooting](#troubleshooting)
+- [Watch Mode Visual Feedback](#watch-mode-visual-feedback)
+- [Documentation](#-documentation)
+- [Additional Documentation](#-additional-documentation)
+- [Acknowledgments](#acknowledgments)
+- [License](#license)
+
 ## Features
 
 ✨ **Two Modes**:
@@ -231,30 +250,6 @@ Child builds are regular rows in the table:
 > call per job, so refreshes stay fast. Children of children are not followed (one
 > level only).
 
-## All Running Builds (`--all-running`)
-
-```bash
-# Everything currently running on the server
-python jenkins_monitor.py --all-running
-
-# Limited to your world, refreshed every 30 seconds
-python jenkins_monitor.py --all-running -f CLUSTER_TYPE=selfmanaged --watch
-```
-
-`--all-running` is a standalone mode that answers "what is running on this Jenkins
-server right now?":
-
-- Running builds come from a single Jenkins `/computer` API call, and their details
-  (parameters, causes) from one batched call per distinct running job — fast even on
-  busy servers
-- Each row's `Parent` column is taken from the build's own upstream cause when
-  present (a rebuilt/replayed run keeps the original upstream cause, so rebuilds
-  report the true originating parent); builds started by hand show `Parent: -`
-- Only `-f` parameter filters apply (e.g. `-f CLUSTER_TYPE=selfmanaged` to cut the
-  server-wide noise down to your jobs); every row is `RUNNING` by construction
-- `--job`, `-c`, `-s`, `--status` and `-l` cannot be combined with it — the command
-  exits with an error explaining why
-
 ## Presets
 
 When the command line grows too long (many `--job`, `-f`, `-s`, tuning flags), store the
@@ -315,6 +310,30 @@ Unknown or mistyped keys, wrong value types, and malformed TOML are hard errors
 naming the file and the offending key — as is storing `user`, `token`, `url` or
 `watch` in a preset (credentials belong in env vars; the same preset must work for
 both one-shot and watch mode).
+
+## All Running Builds (`--all-running`)
+
+```bash
+# Everything currently running on the server
+python jenkins_monitor.py --all-running
+
+# Limited to your world, refreshed every 30 seconds
+python jenkins_monitor.py --all-running -f CLUSTER_TYPE=selfmanaged --watch
+```
+
+`--all-running` is a standalone mode that answers "what is running on this Jenkins
+server right now?":
+
+- Running builds come from a single Jenkins `/computer` API call, and their details
+  (parameters, causes) from one batched call per distinct running job — fast even on
+  busy servers
+- Each row's `Parent` column is taken from the build's own upstream cause when
+  present (a rebuilt/replayed run keeps the original upstream cause, so rebuilds
+  report the true originating parent); builds started by hand show `Parent: -`
+- Only `-f` parameter filters apply (e.g. `-f CLUSTER_TYPE=selfmanaged` to cut the
+  server-wide noise down to your jobs); every row is `RUNNING` by construction
+- `--job`, `-c`, `-s`, `--status` and `-l` cannot be combined with it — the command
+  exits with an error explaining why
 
 ## Command-Line Options
 
