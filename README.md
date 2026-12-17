@@ -119,6 +119,7 @@ pip install -r requirements.txt
 ```bash
 export JENKINS_USER="your_username"
 export JENKINS_TOKEN="your_api_token"
+export JENKINS_URL="jenkins_url"
 ```
 
 Get your API token: Jenkins → User → Configure → API Token
